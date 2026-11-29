@@ -5,6 +5,9 @@ packages/
 .vs/
 *.user
 
+# 配布 zip の出力先（tools/make-release.ps1 の既定）
+release/
+
 # 実行時に生成されるファイル
 ClipViewer.ini
 ClipViewer_history.txt

@@ -31,6 +31,10 @@ namespace ClipViewer
         private BindingDirection _bindingDirection;
         private InfoDisplayMode  _infoMode;       // 情報表示モード（Off/Basic/Detailed）
         private bool             _firstSingle;    // F15 先頭単独表示
+        // 見開きの「組の位相」（v0.8.18）: 直近に2枚並べて表示したアンカーの偶奇（0 or 1）。
+        // ジャンプ系操作の着地点はこの位相へ丸める＝今見ている並びの成り行きに従う。
+        // _firstSingle はここに関与しない（新しい本を開いた時の初期値を決めるだけ）。
+        private int              _spreadPhase;
 
         // ---- 回転・反転 ----
         private int  _rotationAngle = 0;   // 0, 90, 180, 270
@@ -47,6 +51,8 @@ namespace ClipViewer
         private readonly Dictionary<int, bool>        _wideCache  = new Dictionary<int, bool>(); // true=横長
         private readonly Dictionary<int, int[]>       _srcSizeCache = new Dictionary<int, int[]>(); // ソース原寸 [w,h]（フィルタ適用後も原寸を保持）
         private readonly HashSet<int>                  _brokenFiles = new HashSet<int>();
+        // 一過性の読み込み失敗をログに記録済みのページ（同じ失敗の連投を防ぐだけ。v0.8.16）
+        private readonly HashSet<int>                  _loggedTransientFail = new HashSet<int>();
         private readonly object                        _cacheLock   = new object();
         private CancellationTokenSource                _prefetchCts;
 
@@ -76,6 +82,38 @@ namespace ClipViewer
         private int          _gifLoopLimit;              // _loopN の N（0=無制限=_loop）
         private int          _gifLoopCount;              // 完了したループ回数
 
+        // ---- ファイル名の再生識別子（F61, v0.8.26）----
+        // 末尾に _loop/_loopN・_once・_reve・_forw・_sNNN を順不同で並べられる（同じ種類が重なったら後ろを無視）。
+        // 識別子が効くのは再生開始時だけ。識別子付きファイルに入るとき速度・向き・再生モードを控えておき、
+        // 再生中の操作は自由にさせ、別のファイルへ移るときに控えた状態へ全部戻す（再生中の操作も捨てる）。
+        // 控えている間に ini へ保存するときは、控えた値の方を書く（ファイル指定・一時操作は永続化しない）
+        private string      _identPath;                  // 識別子を適用中のファイル（null=なし）
+        private double      _identSnapSpeed;
+        private bool        _identSnapReverse;
+        private GifPlayMode _identSnapMode;
+        // 情報表示の「ファイル指定」表記。利用者がその項目をキーで変えたら外す
+        private bool        _identSpeedShown, _identDirShown, _identOnceShown;
+
+        // ---- アニメ再生速度・逆再生（F60, v0.8.22）----
+        // 調整値 _animSpeedAdj は -250〜+250（%）。加速側と減速側を対称に扱う:
+        //   +x → (1 + x/100) 倍速、-x → 1/(1 + x/100) 倍速（+250=3.5倍速、-250=1/3.5倍速）
+        // フレームの表示時間を倍率で割るだけで、デコード済みフレーム・遅延配列には手を入れない。
+        // ページ・アーカイブを移っても維持する（起動をまたぐかは ini の AnimSpeedRemember）
+        private const double AnimSpeedMax = 250;
+        private double       _animSpeedAdj;
+        private bool         _animReverse;
+        private bool         _gifReverseStartPending;    // 逆再生で開いたアニメが全フレームのデコード待ち（終わったら最終フレームから始める）
+        // 押し続け（長押し）の追跡: キーリピートには頼らず、KeyDown/KeyUp と押下時刻から値を計算する
+        private int             _speedHoldDir;           // +1=加速中 / -1=減速中 / 0=押していない
+        private Key             _speedHoldKey;           // 押し続けているキー（離し忘れ検知用）
+        private double          _speedHoldStartAdj;      // 押し始めた時点の調整値
+        private long            _speedHoldStartTick;
+        private bool            _speedUpDown, _speedDownDown;  // 加速/減速キーそれぞれが押されているか（同時押し判定）
+        private bool            _speedResetLatched;      // 同時押しでリセットした後、両方離すまで変化させない
+        private DispatcherTimer _speedHoldTimer;
+        // 押してからこの時間までは「1回押し」（AnimSpeedStep だけ変える）。超えたら滑らかに変化させる
+        private static readonly double SpeedHoldDelaySec = 0.3;
+
         // vsync と frame delay のズレを吸収する早め判定幅（2ms）
         private static readonly long _earlyAdvanceTicks = Stopwatch.Frequency * 2 / 1000;
 
@@ -96,6 +134,28 @@ namespace ClipViewer
         private ZipArchive                 _lazyZip;                    // 遅延展開中のZIP（null=遅延なし）
         private readonly object            _zipLock = new object();
         private Dictionary<string, string> _zipEntryByPath;             // temp先フルパス → ZIPエントリ名
+        // 画像PDF（F59, v0.8.21）も同じ遅延展開の考え方で扱う。アクセスは _zipLock で直列化
+        private PdfImageSource             _lazyPdf;                    // 遅延展開中のPDF（null=PDFでない）
+        private Dictionary<string, PdfImageSource.PageImage> _pdfPageByPath;  // temp先フルパス → PDFページ
+        // ---- アーカイブのロック緩和（v0.8.27）----
+        // 開いている間も「名前変更・移動・削除」は通す（FileShare.Delete）。背景スイープが全ページを展開し終えたら
+        // 本体を閉じてロックを完全に外す（_archiveReleased）。_lazyZip/_lazyPdf は「どのアーカイブか」の同一性判定に
+        // 使い続けるので null にしない。解放後に未展開ページが要る時だけ一瞬開き直す（同じファイルのままか確認してから）
+        private bool                       _archiveReleased;
+        private string                     _lazyArchivePath;            // 遅延展開中のアーカイブ（背景スレッドから読むので _zipLock 下で更新）
+        private long                       _archiveStampLen;            // 開いた時のサイズ
+        private DateTime                   _archiveStampTime;           // 開いた時の更新日時(UTC)
+
+        // EPUB/PDF の綴じ方向指定で一時的に向きを変えているときの、利用者自身の向き（null=上書きしていない）。
+        // ini にはこちらを保存し、本を離れたら戻す（＝本の指定は非永続。v0.8.21）
+        private BindingDirection?          _bindingBeforeBook;
+
+        private void RestoreBindingFromBook()
+        {
+            if (_bindingBeforeBook == null) return;
+            _bindingDirection  = _bindingBeforeBook.Value;
+            _bindingBeforeBook = null;
+        }
 
         // アーカイブ対象の画像拡張子（列挙・展開共通）
         private static readonly HashSet<string> _archiveImageExts =
@@ -103,12 +163,17 @@ namespace ClipViewer
             { ".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif" };
 
         private static readonly string[] _archiveExts =
-            { ".zip", ".cbz", ".rar", ".7z", ".lzh" };
+            { ".zip", ".cbz", ".rar", ".7z", ".lzh", ".epub", ".pdf" };
 
         // 通常フォルダ閲覧の対象拡張子（Directory.GetFiles 用ワイルドカード、F18）。
         // 列挙箇所（初期ロード / 兄弟ディレクトリ移動 / 再読み込み）で共有する
         private static readonly string[] _viewerExtPatterns =
             { "*.clip", "*.psd", "*.jpg", "*.jpeg", "*.png", "*.webp", "*.gif", "*.avif" };
+
+        // 上のワイルドカードから作る拡張子集合（D&D の受理判定用、v0.8.13）。
+        // 対応形式を増やすときは _viewerExtPatterns だけ直せば両方に効く
+        private static readonly HashSet<string> _viewerExts =
+            new HashSet<string>(_viewerExtPatterns.Select(p => p.Substring(1)), StringComparer.OrdinalIgnoreCase);
 
         // 直近に列挙した通常フォルダ（再読み込み時のフォールバック。空フォルダで開いた場合でも
         // ファイル追加後の再読み込みができるように保持する。F55）
@@ -124,6 +189,11 @@ namespace ClipViewer
         private bool   _isFullscreen   = true;
         private double _windowedLeft   = 100, _windowedTop    = 100;
         private double _windowedWidth  = 1280, _windowedHeight = 800;
+        // 起動直後のウィンドウ位置復元が済むまで true にしない（v0.8.13）。
+        // XAML の WindowState=Maximized で表示 → Window_Loaded の前に
+        // LocationChanged/SizeChanged が既定位置で発火し、ini から読んだ
+        // _windowed* を上書きしてしまうのを防ぐ（位置記憶が効かない原因だった）
+        private bool   _windowPosRestored = false;
 
         // ---- ドラッグ状態 ----
         private bool   _isDragging    = false;
@@ -148,6 +218,8 @@ namespace ClipViewer
 
         // ---- F51 シークバー ----
         private bool _seekBarShown = false;  // フェードイン済みか
+        // シークバーが出現するマウス領域は ini の SeekBarZonePercent（クライアント領域高さの%）で決まる。
+        // v0.8.8=固定50px → v0.8.19=固定100px → v0.8.20 で割合指定の設定値化（既定15%）
         private bool _seekDragging = false;  // サムをドラッグ中か
 
         // ---- F52 アーカイブ閲覧位置の復元 ----
@@ -192,6 +264,7 @@ namespace ClipViewer
             StartupLog($"引数: {initialFilePath ?? "(なし)"}");
 
             InitializeComponent();
+            Title = $"{AppInfo.Name} v{AppInfo.Version}";  // 版数は AppInfo の定数から（XAML に直書きしない）
 
             _settings = IniFileManager.Load();
             StartupLog($"ini 読み込み完了 (Mode={_settings.LastMode}, Info={_settings.LastInfoMode}, Moire={_settings.MoireFilterEnabled}, Sharpen={_settings.SharpenEnabled})");
@@ -202,6 +275,11 @@ namespace ClipViewer
             _infoMode         = _settings.LastInfoMode;
             _firstSingle      = _settings.LastFirstSingle;
             _gifPlayMode      = _settings.LastGifPlayMode;
+            if (_settings.AnimSpeedRemember)  // 既定は復元しない＝起動のたびに通常速度・順再生（F60）
+            {
+                _animSpeedAdj = _settings.LastAnimSpeed;
+                _animReverse  = _settings.LastAnimReverse;
+            }
             _isFullscreen     = _settings.LastIsFullscreen;
             _windowedLeft     = _settings.LastWindowedLeft;
             _windowedTop      = _settings.LastWindowedTop;
@@ -218,6 +296,8 @@ namespace ClipViewer
 
             // ini 外部変更の自動再読み込み（F54, v0.8.6）: エディタから戻った時に発火
             Activated += Window_Activated;
+            // 他のウィンドウへ移ると KeyUp が届かないので、押し続け中の速度変化をここで止める（F60）
+            Deactivated += (s, e) => EndAllSpeedHold();
             StartupLog("ctor 完了");
         }
 
@@ -272,7 +352,102 @@ namespace ClipViewer
             if (_currentIndex < 0)
                 _currentIndex = 0;
 
+            ResetSpreadPhase();
             SeekFirstValid();
+        }
+
+        // =========================================================
+        // ドラッグ&ドロップで開く（F56, v0.8.13）
+        // 表示中のウィンドウへ画像 / アーカイブを落とすとその場で開き直す。
+        // =========================================================
+
+        private void Window_DragOver(object sender, DragEventArgs e)
+        {
+            e.Effects = (PickDropTarget(e.Data) != null)
+                ? DragDropEffects.Copy
+                : DragDropEffects.None;
+            e.Handled = true;
+        }
+
+        private void Window_Drop(object sender, DragEventArgs e)
+        {
+            e.Handled = true;
+            string path = PickDropTarget(e.Data);
+            if (path == null)
+            {
+                ShowNotification("エラー：対応していない形式です");
+                return;
+            }
+            Activate();
+            OpenPath(path);
+        }
+
+        /// <summary>
+        /// ドロップされたデータから最初に開けるファイルを選ぶ。開けないものは無視する。
+        /// 複数同時ドロップは自然順で先頭のファイルを対象にする
+        /// （同フォルダの残りは通常どおり一覧に載るため、そこからページ送りできる）。
+        /// </summary>
+        private static string PickDropTarget(IDataObject data)
+        {
+            try
+            {
+                if (data == null || !data.GetDataPresent(DataFormats.FileDrop)) return null;
+                var paths = data.GetData(DataFormats.FileDrop) as string[];
+                if (paths == null || paths.Length == 0) return null;
+
+                var candidates = paths.Where(p => !string.IsNullOrEmpty(p) && IsOpenableFile(p)).ToList();
+                if (candidates.Count == 0) return null;
+                candidates.Sort(NaturalSort.Comparer);
+                return candidates[0];
+            }
+            catch { return null; }  // 他アプリからの独自形式など、解釈できないデータは黙って拒否
+        }
+
+        /// <summary>画像 or アーカイブとして開ける拡張子か。</summary>
+        private static bool IsOpenableFile(string path)
+        {
+            string ext = Path.GetExtension(path).ToLowerInvariant();
+            return _viewerExts.Contains(ext) || Array.IndexOf(_archiveExts, ext) >= 0;
+        }
+
+        /// <summary>
+        /// 別のファイルを開き直す（v0.8.13）。
+        /// アーカイブ閲覧中に通常ファイルへ移る場合の後始末（閲覧位置の記録・一時フォルダ削除）も行う。
+        /// </summary>
+        private void OpenPath(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return;
+            if (!File.Exists(LongPath.Fix(path)))
+            {
+                ShowNotification("エラー：ファイルが見つかりません");
+                return;
+            }
+
+            bool isArchive = Array.IndexOf(_archiveExts, Path.GetExtension(path).ToLowerInvariant()) >= 0;
+
+            StopGifAnimation();
+            _prefetchCts?.Cancel();
+
+            // アーカイブ → 通常ファイルへ移る場合はここで後始末する
+            // （アーカイブ → アーカイブは LoadArchiveAsync 側が同じ処理を行うので二重にやらない）
+            if (!isArchive && _currentArchivePath != null)
+            {
+                SaveArchivePosition();
+                CleanupTempDir();
+                _currentArchivePath = null;
+                RestoreBindingFromBook();  // 本（EPUB/PDF）の綴じ方向指定はその本の間だけ
+            }
+
+            // 新しい List に差し替えて、実行中の背景デコードの書き戻しを参照比較で無効化する
+            // （ReloadCache と同じ手口。F55 の設計メモ参照）
+            _clipFiles = new List<string>();
+            ClearImageCaches();
+            ClearNavHistory();
+            _currentIndex = 0;
+            ResetZoom();
+            ErrorText.Visibility = Visibility.Collapsed;
+
+            LoadFileList(path);
         }
 
         // =========================================================
@@ -285,7 +460,10 @@ namespace ClipViewer
         /// </summary>
         private void LoadArchiveAsync(string archivePath)
         {
-            ShowError($"アーカイブを展開中...\n{Path.GetFileName(archivePath)}");
+            string archExt = Path.GetExtension(archivePath).ToLowerInvariant();
+            bool   isPdf   = (archExt == ".pdf");
+            ShowError((isPdf ? "PDFを読み込み中..." : "アーカイブを展開中...")
+                    + $"\n{Path.GetFileName(archivePath)}");
 
             // 現在のアーカイブの表示位置を履歴に記録（F52、アーカイブ切替時）
             SaveArchivePosition();
@@ -300,49 +478,106 @@ namespace ClipViewer
                 Path.GetFileNameWithoutExtension(archivePath) + "_" + uniqueId);
             Directory.CreateDirectory(tempDir);
 
-            string archExt = Path.GetExtension(archivePath).ToLowerInvariant();
-            bool   lazy    = (archExt == ".zip" || archExt == ".cbz");
+            // EPUB も実体は ZIP なので遅延展開経路に乗せる（v0.8.17）
+            bool   lazy    = (archExt == ".zip" || archExt == ".cbz" || archExt == ".epub");
 
             Task.Run(() =>
             {
                 List<string> files = new List<string>();
                 var entryMap = lazy ? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) : null;
-                ZipArchive zip = null;
+                var pdfMap   = isPdf ? new Dictionary<string, PdfImageSource.PageImage>(StringComparer.OrdinalIgnoreCase) : null;
+                ZipArchive     zip = null;
+                PdfImageSource pdf = null;
+                long     stampLen  = 0;
+                DateTime stampTime = DateTime.MinValue;
                 string errorMsg = null;
+                var epubDir = EpubReader.PageDirection.Unspecified;  // EPUB/PDF の綴じ方向（UIスレッドで適用）
                 try
                 {
-                    if (lazy)
+                    if (isPdf)
+                    {
+                        // 画像PDF（F59, v0.8.21）: ページツリーを辿って「各ページの画像」の一覧だけ作る。
+                        // 画像の取り出しは ZIP と同じく EnsureExtracted（オンデマンド）と背景スイープに任せる。
+                        // 並びはPDFのページ順なので Sort しない
+                        pdf = PdfImageSource.Open(LongPath.Fix(archivePath));
+                        epubDir = pdf.Direction;
+                        foreach (var page in pdf.Pages)
+                        {
+                            string destPath = Path.Combine(tempDir, page.FileName);
+                            pdfMap[destPath] = page;
+                            files.Add(destPath);
+                        }
+                    }
+                    else if (lazy)
                     {
                         // 遅延展開（v0.8.4）: エントリ列挙のみで即表示を開始する。
                         // 実体化は EnsureExtracted（オンデマンド）と背景スイープに任せるため、
                         // 無圧縮ZIPの巨大アーカイブでも一瞬で開ける。
-                        zip = ZipFile.OpenRead(LongPath.Fix(archivePath));
-                        foreach (var entry in zip.Entries)
+                        zip = OpenZipShared(LongPath.Fix(archivePath));
+
+                        // EPUB は OPF の spine が読み順の正。ここで並び順リストを得て、
+                        // 得られたらそれを採用する（自然順ソートはしない）。失敗時は従来列挙にフォールバック（v0.8.17）。
+                        List<string> orderedEntries = (archExt == ".epub")
+                            ? EpubReader.GetOrderedImageEntries(zip, out epubDir)
+                            : null;
+
+                        if (orderedEntries != null && orderedEntries.Count > 0)
                         {
-                            if (string.IsNullOrEmpty(entry.Name)) continue;
-                            if (!_archiveImageExts.Contains(
-                                    Path.GetExtension(entry.Name).ToLowerInvariant())) continue;
+                            foreach (string entryName in orderedEntries)
+                            {
+                                string safePath = SanitizeArchivePath(entryName);
+                                if (string.IsNullOrEmpty(safePath)) continue;
 
-                            string safePath = SanitizeArchivePath(entry.FullName);
-                            if (string.IsNullOrEmpty(safePath)) continue;
-
-                            string destPath = Path.Combine(tempDir, safePath);
-                            if (entryMap.ContainsKey(destPath)) continue;  // サニタイズ衝突は先勝ち
-                            entryMap[destPath] = entry.FullName;
-                            files.Add(destPath);
+                                string destPath = Path.Combine(tempDir, safePath);
+                                if (entryMap.ContainsKey(destPath)) continue;  // サニタイズ衝突は先勝ち
+                                entryMap[destPath] = entryName;
+                                files.Add(destPath);
+                            }
+                            // OPF順を維持するため Sort しない
                         }
-                        files.Sort(NaturalSort.Comparer);
+                        else
+                        {
+                            foreach (var entry in zip.Entries)
+                            {
+                                if (string.IsNullOrEmpty(entry.Name)) continue;
+                                if (!_archiveImageExts.Contains(
+                                        Path.GetExtension(entry.Name).ToLowerInvariant())) continue;
+
+                                string safePath = SanitizeArchivePath(entry.FullName);
+                                if (string.IsNullOrEmpty(safePath)) continue;
+
+                                string destPath = Path.Combine(tempDir, safePath);
+                                if (entryMap.ContainsKey(destPath)) continue;  // サニタイズ衝突は先勝ち
+                                entryMap[destPath] = entry.FullName;
+                                files.Add(destPath);
+                            }
+                            files.Sort(NaturalSort.Comparer);
+                        }
                     }
                     else
                     {
                         // RAR/LZH/7z: 7z.exe による一括展開（従来どおり）
                         files = ExtractImages(archivePath, tempDir);
                     }
+
+                    // 解放後に開き直す時の同一性確認用（開いている間は書き換え不可なので、ここで控えた値が正）
+                    if (zip != null || pdf != null)
+                    {
+                        try
+                        {
+                            var fi = new FileInfo(LongPath.Fix(archivePath));
+                            stampLen  = fi.Length;
+                            stampTime = fi.LastWriteTimeUtc;
+                        }
+                        catch { stampLen = -1; }  // 控えられない → 解放後の開き直しはしない
+                    }
                 }
                 catch (Exception ex)
                 {
                     try { zip?.Dispose(); } catch { }
+                    try { pdf?.Dispose(); } catch { }
                     zip      = null;
+                    pdf      = null;
                     files    = new List<string>();
                     errorMsg = ex.Message;
                     try { Directory.Delete(tempDir, recursive: true); } catch { }
@@ -352,14 +587,16 @@ namespace ClipViewer
                 {
                     if (errorMsg != null)
                     {
-                        ShowError($"アーカイブを展開できません:\n{errorMsg}\n\nEsc で終了");
+                        ShowError((isPdf ? "PDFを開けません:" : "アーカイブを展開できません:")
+                                + $"\n{errorMsg}\n\nEsc で終了");
                         return;
                     }
                     if (files.Count == 0)
                     {
                         try { zip?.Dispose(); } catch { }
-                        ShowError($"アーカイブ内に画像が見つかりません:\n"
-                                + $"{Path.GetFileName(archivePath)}\n\nEsc で終了");
+                        try { pdf?.Dispose(); } catch { }
+                        ShowError((isPdf ? "PDF内に画像が見つかりません:" : "アーカイブ内に画像が見つかりません:")
+                                + $"\n{Path.GetFileName(archivePath)}\n\nEsc で終了");
                         try { Directory.Delete(tempDir, recursive: true); } catch { }
                         return;
                     }
@@ -370,8 +607,35 @@ namespace ClipViewer
                     _currentIndex       = 0;
                     lock (_zipLock)
                     {
-                        _lazyZip        = zip;       // null = 遅延なし（7z系）
+                        _lazyZip        = zip;       // null = 遅延なし（7z系・PDF）
                         _zipEntryByPath = entryMap;
+                        _lazyPdf        = pdf;       // null = PDFでない
+                        _pdfPageByPath  = pdfMap;
+                        _archiveReleased  = false;
+                        _lazyArchivePath  = archivePath;
+                        _archiveStampLen  = stampLen;
+                        _archiveStampTime = stampTime;
+                    }
+
+                    // EPUB/PDF が綴じ方向を明示していれば、その向きへ自動で合わせる（v0.8.17 / PDFは v0.8.21）。
+                    // 最初の描画前に反映し、実際に変わった時だけ通知。ini(LastBinding) は書き換えない（非永続）。
+                    // 前の本の指定で一時的に変えていた向きは、まず利用者の向きへ戻す
+                    // （旧実装は終了時にそのまま ini へ保存してしまい、「非永続」になっていなかった。v0.8.21 修正）
+                    RestoreBindingFromBook();
+                    string bindingNote = null;
+                    if (epubDir != EpubReader.PageDirection.Unspecified)
+                    {
+                        var want = (epubDir == EpubReader.PageDirection.RightToLeft)
+                            ? BindingDirection.Right : BindingDirection.Left;
+                        if (_bindingDirection != want)
+                        {
+                            _bindingBeforeBook = _bindingDirection;
+                            _bindingDirection  = want;
+                            string src = isPdf ? "PDF" : "EPUB";
+                            bindingNote = (want == BindingDirection.Right)
+                                ? $"右綴じで開きました（{src}の指定）"
+                                : $"左綴じで開きました（{src}の指定）";
+                        }
                     }
 
                     // 履歴があれば前回の表示位置から再開（F52、機能ON時のみ）
@@ -391,6 +655,7 @@ namespace ClipViewer
 
                     ClearImageCaches();
                     ClearNavHistory();
+                    ResetSpreadPhase();
                     NormalizeAnchor();
                     SeekFirstValid();
 
@@ -399,9 +664,14 @@ namespace ClipViewer
                         _resumeNotifyPending = false;
                         ShowNotification("前回の位置から再開（Home で先頭へ）", 1.5);
                     }
+                    else if (bindingNote != null)
+                    {
+                        ShowNotification(bindingNote, 1.5);
+                    }
 
                     // 背景で残り全エントリを順次実体化（シークバー大ジャンプ・保存操作の先回り）
-                    if (lazy) StartLazyExtractionSweep(files, zip);
+                    if (lazy)  StartLazyExtractionSweep(files, () => ReferenceEquals(_lazyZip, zip));
+                    if (isPdf) StartLazyExtractionSweep(files, () => ReferenceEquals(_lazyPdf, pdf));
                 });
             });
         }
@@ -417,6 +687,36 @@ namespace ClipViewer
         /// </summary>
         private void EnsureExtracted(string path)
         {
+            // 画像PDF（F59, v0.8.21）: そのページの画像を取り出して書き出す。
+            // 未対応の圧縮形式（JPEG 2000 等）は NotSupportedException のまま上げ、
+            // 読み込み側（BF06 の分類）で「壊れ扱い」＝再試行しない扱いにさせる
+            var pdf  = _lazyPdf;
+            var pmap = _pdfPageByPath;
+            if (pdf != null && pmap != null && pmap.TryGetValue(path, out var page))
+            {
+                if (File.Exists(LongPath.Fix(path))) return;
+                lock (_zipLock)
+                {
+                    if (File.Exists(LongPath.Fix(path))) return;
+                    if (!ReferenceEquals(_lazyPdf, pdf)) return;  // PDF切替/終了済み → 中断
+                    if (_archiveReleased) EnsureArchiveUnchanged();  // 解放後は一瞬開き直すので、別物になっていないか先に確認
+
+                    Directory.CreateDirectory(LongPath.Fix(Path.GetDirectoryName(path)));
+                    string part = path + ".part";
+                    try
+                    {
+                        pdf.ExtractTo(page, LongPath.Fix(part));
+                    }
+                    catch
+                    {
+                        try { File.Delete(LongPath.Fix(part)); } catch { }
+                        throw;
+                    }
+                    File.Move(LongPath.Fix(part), LongPath.Fix(path));
+                }
+                return;
+            }
+
             var zip = _lazyZip;
             var map = _zipEntryByPath;
             if (zip == null || map == null) return;
@@ -428,14 +728,56 @@ namespace ClipViewer
                 if (File.Exists(LongPath.Fix(path))) return;
                 if (!ReferenceEquals(_lazyZip, zip)) return;  // アーカイブ切替/終了済み → 中断
 
-                var entry = zip.GetEntry(entryName);
-                if (entry == null) return;
-
-                Directory.CreateDirectory(LongPath.Fix(Path.GetDirectoryName(path)));
-                string part = path + ".part";
-                entry.ExtractToFile(LongPath.Fix(part), overwrite: true);
-                File.Move(LongPath.Fix(part), LongPath.Fix(path));
+                if (_archiveReleased)
+                {
+                    // 解放後（v0.8.27）: 閉じた zip は使えないので、同じファイルのままか確認して一瞬だけ開き直す
+                    EnsureArchiveUnchanged();
+                    using (var z = OpenZipShared(LongPath.Fix(_lazyArchivePath)))
+                        ExtractZipEntry(z, entryName, path);
+                    return;
+                }
+                ExtractZipEntry(zip, entryName, path);
             }
+        }
+
+        /// <summary>ZIP エントリを「.part に展開 → 完成後リネーム」で path へ実体化する（無ければ何もしない）。</summary>
+        private static void ExtractZipEntry(ZipArchive zip, string entryName, string path)
+        {
+            var entry = zip.GetEntry(entryName);
+            if (entry == null) return;
+
+            Directory.CreateDirectory(LongPath.Fix(Path.GetDirectoryName(path)));
+            string part = path + ".part";
+            entry.ExtractToFile(LongPath.Fix(part), overwrite: true);
+            File.Move(LongPath.Fix(part), LongPath.Fix(path));
+        }
+
+        /// <summary>
+        /// ZIP を読み取り専用で開く。開いている間も他のアプリから「名前変更・移動・削除」はできるよう
+        /// FileShare.Delete を付ける（ZipFile.OpenRead は付けないので自前で開く。中身の書き換えは許さない。v0.8.27）。
+        /// エントリ名の解釈は ZipFile.OpenRead と同じ（entryNameEncoding 未指定）。
+        /// </summary>
+        private static ZipArchive OpenZipShared(string path)
+        {
+            var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            try   { return new ZipArchive(fs, ZipArchiveMode.Read, leaveOpen: false); }
+            catch { fs.Dispose(); throw; }
+        }
+
+        /// <summary>
+        /// 解放済みアーカイブを開き直す前の確認。開いた時とサイズ・更新日時が違う（差し替え・書き換え）、
+        /// または見つからない（名前変更・移動・削除）なら IOException。
+        /// IOException は BF06 の分類で「一時的な失敗」になり、ページは壊れ扱いにならない。_zipLock 下で呼ぶ。
+        /// </summary>
+        private void EnsureArchiveUnchanged()
+        {
+            if (_lazyArchivePath == null || _archiveStampLen < 0)
+                throw new IOException("アーカイブの同一性を確認できないため取り出しません");
+            var fi = new FileInfo(LongPath.Fix(_lazyArchivePath));
+            if (!fi.Exists)
+                throw new FileNotFoundException("アーカイブが見つかりません（名前変更・移動・削除）", _lazyArchivePath);
+            if (fi.Length != _archiveStampLen || fi.LastWriteTimeUtc != _archiveStampTime)
+                throw new IOException("アーカイブが開いた後に変更されたため取り出しません");
         }
 
         /// <summary>
@@ -447,6 +789,10 @@ namespace ClipViewer
         {
             try
             {
+                // 解放後（v0.8.27）は閉じた zip から直接読めないので、通常どおり実体化してから読む
+                if (_archiveReleased && !File.Exists(LongPath.Fix(path)))
+                    EnsureExtracted(path);
+
                 if (File.Exists(LongPath.Fix(path)))
                 {
                     var buf = new byte[count];
@@ -464,6 +810,7 @@ namespace ClipViewer
                     lock (_zipLock)
                     {
                         if (!ReferenceEquals(_lazyZip, zip)) return null;
+                        if (_archiveReleased) return null;  // 閉じた後（上で実体化できなかった）
                         var entry = zip.GetEntry(entryName);
                         if (entry == null) return null;
                         var buf = new byte[count];
@@ -481,19 +828,40 @@ namespace ClipViewer
 
         /// <summary>
         /// 遅延展開の背景スイープ。先頭から順に全エントリを実体化しておく。
-        /// アーカイブが切り替わったら参照不一致で自動中断する。
+        /// アーカイブが切り替わったら stillCurrent が false になり自動中断する（ZIP/PDF 共通）。
+        /// 最後まで回り切ったらアーカイブ本体を閉じてロックを外す（v0.8.27）。
+        /// 展開に失敗したページがあっても閉じる（そのページは必要になった時に一瞬開き直して再挑戦する）。
         /// </summary>
-        private void StartLazyExtractionSweep(List<string> files, ZipArchive zip)
+        private void StartLazyExtractionSweep(List<string> files, Func<bool> stillCurrent)
         {
             Task.Run(() =>
             {
                 Thread.Sleep(1000);  // 初回表示・アニメデコードにIOを譲る
                 foreach (string f in files)
                 {
-                    if (!ReferenceEquals(_lazyZip, zip)) return;
+                    if (!stillCurrent()) return;
                     try { EnsureExtracted(f); } catch { }
                 }
+                ReleaseArchiveFile(stillCurrent);
             });
+        }
+
+        /// <summary>
+        /// 全ページ展開済みのアーカイブ本体を閉じる（v0.8.27）。以後は他のアプリから上書きもできる。
+        /// _lazyZip/_lazyPdf は同一性判定に使うので参照は残す（ZipArchive は破棄済み、PDF は解析結果を保持）。
+        /// </summary>
+        private void ReleaseArchiveFile(Func<bool> stillCurrent)
+        {
+            string name;
+            lock (_zipLock)
+            {
+                if (!stillCurrent() || _archiveReleased) return;
+                try { _lazyZip?.Dispose(); } catch { }
+                try { _lazyPdf?.ReleaseFile(); } catch { }
+                _archiveReleased = true;
+                name = Path.GetFileName(_lazyArchivePath ?? "");
+            }
+            StartupLog("アーカイブ解放（全ページ展開済み）: " + name);
         }
 
         /// <summary>アーカイブモード中なら現在の表示位置を履歴に記録する（F52）。機能OFF時は何もしない。</summary>
@@ -678,6 +1046,11 @@ namespace ClipViewer
                 try { _lazyZip?.Dispose(); } catch { }
                 _lazyZip        = null;
                 _zipEntryByPath = null;
+                try { _lazyPdf?.Dispose(); } catch { }
+                _lazyPdf        = null;
+                _pdfPageByPath  = null;
+                _archiveReleased = false;
+                _lazyArchivePath = null;
             }
 
             if (_currentTempDir != null && Directory.Exists(_currentTempDir))
@@ -715,6 +1088,9 @@ namespace ClipViewer
 
         private void DisplayCurrent()
         {
+            // 再生識別子（F61）: 識別子付きファイルから別のファイルへ移ったら、入る前の状態へ戻す
+            LeaveAnimIdent((_currentIndex >= 0 && _currentIndex < _clipFiles.Count) ? _clipFiles[_currentIndex] : null);
+
             if (_clipFiles.Count == 0) return;
 
             ErrorText.Visibility = Visibility.Collapsed;
@@ -736,7 +1112,10 @@ namespace ClipViewer
             if (_displayMode == DisplayMode.Single || SpreadStepSize(_currentIndex) == 1)
                 DisplaySingle();
             else
+            {
+                _spreadPhase = _currentIndex & 1;  // 2枚並べた時だけ位相を更新（v0.8.18）
                 DisplaySpread();
+            }
 
             UpdateInfoPanel();
 
@@ -759,7 +1138,7 @@ namespace ClipViewer
         {
             SpreadGrid.Visibility  = Visibility.Collapsed;
             SingleImage.Visibility = Visibility.Visible;
-            SingleImage.Source     = LoadImage(_currentIndex); // まず最初のフレームを静止表示
+            SingleImage.Source     = LoadImageForDisplay(_currentIndex); // まず最初のフレームを静止表示
 
             // アニメーション処理（v0.8.2 プログレッシブ化）:
             // フレームは背景スレッドでデコードし、先頭フレームが用意でき次第
@@ -788,8 +1167,8 @@ namespace ClipViewer
             int leftIdx, rightIdx;
             ResolveSpreadIndices(out leftIdx, out rightIdx);
 
-            LeftImage.Source  = (leftIdx  >= 0) ? LoadImage(leftIdx)  : null;
-            RightImage.Source = (rightIdx >= 0) ? LoadImage(rightIdx) : null;
+            LeftImage.Source  = (leftIdx  >= 0) ? LoadImageForDisplay(leftIdx)  : null;
+            RightImage.Source = (rightIdx >= 0) ? LoadImageForDisplay(rightIdx) : null;
 
             // 未分類の .gif / .webp があれば背景でアニメ判定し、確定次第 DisplayCurrent を再呼び出し
             TriggerAnimationCheckForSpread();
@@ -1072,8 +1451,12 @@ namespace ClipViewer
                     : $"{src.PixelWidth} × {src.PixelHeight} px";
             }
 
-            // フルパス
-            InfoFullPath.Text = path;
+            // フルパス。アーカイブ閲覧中は一時展開先（%TEMP% 配下）を出しても情報にならないため、
+            // 参照元アーカイブと、その中での位置を表示する（v0.8.14）
+            InfoFullPath.Text = (_currentArchivePath != null)
+                ? _currentArchivePath + Environment.NewLine
+                  + "└ " + GetTempRelativePath(path, _currentTempDir)
+                : path;
 
             // EXIF
             InfoExif.Text = ReadExifSummary(path);
@@ -1149,6 +1532,7 @@ namespace ClipViewer
             {
                 InfoAnimMode.Visibility  = Visibility.Collapsed;
                 InfoAnimPause.Visibility = Visibility.Collapsed;
+                InfoAnimSpeed.Visibility = Visibility.Collapsed;
                 return;
             }
 
@@ -1160,12 +1544,30 @@ namespace ClipViewer
             else
                 mode = _gifPlayMode == GifPlayMode.Loop
                     ? "再生モード: 無限ループ"
-                    : "再生モード: 1ループ→自動遷移";
+                    : (_identOnceShown ? "再生モード: 1ループ→自動遷移（_once）" : "再生モード: 1ループ→自動遷移");
             InfoAnimMode.Text       = mode;
             InfoAnimMode.Visibility = Visibility.Visible;
 
             InfoAnimPause.Text       = "一時停止中";
             InfoAnimPause.Visibility = _gifPaused ? Visibility.Visible : Visibility.Collapsed;
+
+            // 再生速度・逆再生（F60）は通常から外れているときだけ表示する。
+            // 再生識別子（F61）で決めた値は、通常どおり（_s100・_forw）でも「ファイル指定」として出す
+            bool showSpeed = (int)Math.Round(_animSpeedAdj) != 0 || _identSpeedShown;
+            bool showDir   = _animReverse || _identDirShown;
+            if (showSpeed || showDir)
+            {
+                string text = showSpeed ? AnimSpeedText(_animSpeedAdj) : "";
+                if (showDir) text += (text.Length > 0 ? "・" : "") + (_animReverse ? "逆再生" : "順再生");
+                // どれがファイル指定かは2行目に短くまとめる（1行に入れるとパネル幅を超えるため）
+                var marks = new List<string>();
+                if (_identSpeedShown) marks.Add("速度");
+                if (_identDirShown)   marks.Add("向き");
+                if (marks.Count > 0) text += "\n（ファイル指定: " + string.Join("・", marks) + "）";
+                InfoAnimSpeed.Text       = text;
+                InfoAnimSpeed.Visibility = Visibility.Visible;
+            }
+            else InfoAnimSpeed.Visibility = Visibility.Collapsed;
         }
 
         /// <summary>アニメ再生フレーム表示を現在状態から更新する（パネル再構築時用）。非再生時は非表示。</summary>
@@ -1219,7 +1621,7 @@ namespace ClipViewer
                 int[] src = null;
                 lock (_cacheLock) { _srcSizeCache.TryGetValue(fileIdx, out src); }
                 if (src != null && src[0] > 0 && src[1] > 0)
-                    pct = ComputeFitScale(src[0], src[1]) * _zoomFactor * 100.0;
+                    pct = ComputeFitScale(src[0], src[1]) * RotateFitScale.ScaleX * _zoomFactor * 100.0;
             }
             if (pct <= 0)
                 return _zoomFactor == 1.0 ? "Fit" : $"{_zoomFactor * 100:F0}%";
@@ -1253,7 +1655,7 @@ namespace ClipViewer
                 lock (_cacheLock) { _srcSizeCache.TryGetValue(idx, out src); }
                 if (src != null && src[0] > 0 && src[1] > 0)
                 {
-                    double fit = ComputeFitScale(src[0], src[1]);
+                    double fit = ComputeFitScale(src[0], src[1]) * RotateFitScale.ScaleX;  // 回転補正込み（v0.8.28）
                     if (fit > 0) snaps.Add(1.0 / fit);
                 }
             }
@@ -1322,18 +1724,83 @@ namespace ClipViewer
 
                     if (data == null || data.Length == 0)
                     {
-                        lock (_cacheLock) { _brokenFiles.Add(index); }
+                        // プレビューを持たないファイル自体の性質＝何度読んでも同じ
+                        MarkBroken(index, files, "プレビュー画像なし");
                         return null;
                     }
                 }
 
                 return DecodeAndFilter(index, path, data);
             }
-            catch
+            catch (Exception ex)
             {
-                lock (_cacheLock) { _brokenFiles.Add(index); }
+                // BF06(v0.8.16): 従来はあらゆる例外で恒久的に「壊れ扱い」にしていたため、
+                // アーカイブ切替中の展開中断・一時フォルダ削除・メモリ逼迫といった
+                // **遷移中の一過性失敗でページが永久に真っ黒**になっていた。
+                // ファイル自体が画像として成立していない場合のみ壊れ扱いにする。
+                if (IsPermanentDecodeFailure(ex))
+                {
+                    MarkBroken(index, files, ex.GetType().Name);
+                }
+                else
+                {
+                    // 一過性失敗は再試行され続けるため、記録は1ページにつき1回だけにする
+                    // （読めないファイルが1つあるだけで先読みが毎回叩き、ログが溢れる）
+                    bool first;
+                    lock (_cacheLock) { first = _loggedTransientFail.Add(index); }
+                    if (first)
+                        StartupLog($"読み込み一時失敗 idx={index} {ex.GetType().Name}: {Path.GetFileName(path)}");
+                }
                 return null;
             }
+        }
+
+        /// <summary>
+        /// ファイル自体が画像として成立していない（＝何度読み直しても失敗する）例外か。
+        /// これ以外（ファイル欠如・IOエラー・メモリ不足・遷移由来）は一過性として扱い、
+        /// 壊れ扱いにせず次の表示・先読みで読み直させる。
+        /// </summary>
+        private static bool IsPermanentDecodeFailure(Exception ex)
+        {
+            return ex is FileFormatException      // 画像として壊れている / 未対応の内容
+                || ex is NotSupportedException;   // 対応するデコーダが無い
+        }
+
+        /// <summary>
+        /// 「このページは壊れている」と記録する（v0.8.16）。
+        /// **読み込みを開始したときと同じファイルリストの場合だけ記録する。**
+        /// 途中でアーカイブ切替・再読み込み・D&D が入っていると、同じ番号は既に別のファイルを
+        /// 指しているため、無関係なページを黒くしてしまう（先読みの書き戻しガードと同じ考え方）。
+        /// </summary>
+        private void MarkBroken(int index, List<string> files, string reason)
+        {
+            lock (_cacheLock)
+            {
+                if (!ReferenceEquals(_clipFiles, files)) return;  // 別のリストへ切替済み → 記録しない
+                _brokenFiles.Add(index);
+            }
+            string name = (index >= 0 && index < files.Count) ? Path.GetFileName(files[index]) : "?";
+            StartupLog($"読み込み失敗（壊れ扱い） idx={index} {reason}: {name}");
+        }
+
+        /// <summary>
+        /// 表示用の画像読み込み（v0.8.16）。
+        /// 壊れ扱いになっていても、**実際に表示するページは諦めずに一度だけ読み直す**。
+        /// それでも駄目なときは黙って黒くせず、失敗した旨を通知する。
+        /// </summary>
+        private BitmapSource LoadImageForDisplay(int index)
+        {
+            if (index < 0 || index >= _clipFiles.Count) return null;
+
+            BitmapSource bmp = LoadImage(index);
+            if (bmp != null) return bmp;
+
+            lock (_cacheLock) { _brokenFiles.Remove(index); }  // 壊れ扱いを解除して再挑戦
+            bmp = LoadImage(index);
+
+            if (bmp == null)
+                ShowNotification("エラー：画像を読み込めませんでした（R で再読み込み）");
+            return bmp;
         }
 
         // =========================================================
@@ -1619,6 +2086,7 @@ namespace ClipViewer
                 _wideCache.Clear();
                 _srcSizeCache.Clear();
                 _brokenFiles.Clear();
+                _loggedTransientFail.Clear();
                 _gifFrameCache.Clear();
                 _gifDelayCache.Clear();
                 _gifAvailCache.Clear();
@@ -1861,41 +2329,32 @@ namespace ClipViewer
         /// 見開きモードのアンカーを正規化する。
         /// 単ページモードから見開きモードへの切り替えや起動時に呼ぶ。
         ///
-        /// _firstSingle=OFF: 偶数アンカー（0,2,4...）に丸める
-        /// _firstSingle=ON : 0（表紙）または奇数アンカー（1,3,5...）に丸める
-        ///
-        /// preferForward=false（既定）: パリティ補正は後退方向（idx-1）
-        ///   → 初期ロード・モード切替・ページスキップ時に使用。
-        ///     現在ファイルが見開きに含まれるよう後退して丸める。
-        /// preferForward=true: _firstSingle=ON への補正のみ前進方向（idx+1）
-        ///   → ToggleFirstSingle の OFF→ON 時に使用。
-        ///     往路+1 / 復路-1 で往復トグルのドリフトをキャンセルする。
+        /// v0.8.18 改定: 丸め先は「先頭単独のON/OFFで決まる固定の偶奇」ではなく、
+        /// 直近に見開き表示した並びの位相（_spreadPhase）。
+        ///   - 通常送り・単ページ送り（ズレ修正）・横長ページ通過で生じた今の並びを、
+        ///     シーク／スキップ／モード切替／再読み込みが壊さない。
+        ///   - _firstSingle はここでは一切参照しない（先頭ページ表示時の SpreadStepSize のみで作用）。
+        /// 丸めは常に後退方向（idx-1）＝狙ったページが見開きに含まれる側へ寄せる。
         /// </summary>
-        private void NormalizeAnchor(bool preferForward = false)
+        private void NormalizeAnchor()
         {
             if (_displayMode != DisplayMode.Spread || _clipFiles.Count == 0) return;
 
-            // 末尾端数ページ / 横長画像 は SpreadStepSize=1 で単独アンカーとして有効。
+            // 先頭表紙 / 末尾端数ページ / 横長画像 は SpreadStepSize=1 で単独アンカーとして有効。
             // _wideCache / ファイル末尾のみで判断（画像ロードなし）。
             if (SpreadStepSizeCachedOnly(_currentIndex) == 1) return;
 
-            if (_firstSingle)
-            {
-                if (_currentIndex == 0) return;                          // 表紙はそのまま
-                if (_currentIndex % 2 == 0)                              // 偶数 > 0 → 奇数に丸める
-                {
-                    if (preferForward)
-                        _currentIndex = _currentIndex + 1;               // 前進方向（ToggleFirstSingle OFF→ON 用）
-                    else
-                        _currentIndex = Math.Max(1, _currentIndex - 1);  // 後退方向（既定）
-                }
-            }
-            else
-            {
-                if (_currentIndex % 2 == 1)                              // 奇数 → 偶数に丸める（常に後退）
-                    _currentIndex = _currentIndex - 1;
-            }
+            if ((_currentIndex & 1) != _spreadPhase)
+                _currentIndex = Math.Max(0, _currentIndex - 1);
         }
+
+        /// <summary>
+        /// 新しい本（フォルダ/アーカイブ）を開いた時の位相の初期値（v0.8.18）。
+        /// 先頭から普通に送った場合の並びに合わせる:
+        ///   先頭単独ON → 表紙, 1-2, 3-4...（奇数アンカー） / OFF → 0-1, 2-3...（偶数アンカー）
+        /// 履歴からの途中再開などで、まだ一度も見開きを表示していない時の丸め基準になる。
+        /// </summary>
+        private void ResetSpreadPhase() => _spreadPhase = _firstSingle ? 1 : 0;
 
         /// <summary>
         /// _wideCache のみ参照（画像ロードなし）の軽量 SpreadStepSize。
@@ -1926,14 +2385,20 @@ namespace ClipViewer
             if (_isFullscreen)
             {
                 // フルスクリーン → ウィンドウ
+                // WindowState を戻した時点で LocationChanged/SizeChanged が既定位置で発火し
+                // _windowed* を上書きするため、先に控えを取ってから復元する（v0.8.13）
+                double left = _windowedLeft,  top    = _windowedTop;
+                double w    = _windowedWidth, height = _windowedHeight;
+
                 _isFullscreen = false;
                 WindowStyle   = WindowStyle.SingleBorderWindow;
                 WindowState   = WindowState.Normal;
-                Left          = _windowedLeft;
-                Top           = _windowedTop;
-                Width         = _windowedWidth;
-                Height        = _windowedHeight;
+                Left          = left;
+                Top           = top;
+                Width         = w;
+                Height        = height;
                 Cursor        = Cursors.Arrow;
+                EnsureWindowedPositionVisible();
             }
             else
             {
@@ -1944,7 +2409,11 @@ namespace ClipViewer
                 _windowedHeight = Height;
                 _isFullscreen   = true;
                 WindowStyle     = WindowStyle.None;
-                ApplyTargetScreen(_settings.TargetScreen);
+                // 今ウィンドウが乗っているモニタでフルスクリーン化する（v0.8.13）。
+                // 従来は常に TargetScreen へ飛んでいたため、サブモニタで開いていても
+                // メインモニタへ移動してしまっていた
+                int sc = CurrentScreenIndex();
+                ApplyTargetScreen(sc >= 0 ? sc : EffectiveScreenIndex());
                 Cursor          = Cursors.None;
             }
             PersistStateNow();
@@ -2375,24 +2844,36 @@ namespace ClipViewer
             _gifTargetImage = targetImage;
             _gifFrameIndex  = 0;
             _gifPaused      = false;
-            // _loop識別子の解析（v0.8.8）: ファイル名末尾（拡張子除く）の _loop / _loopN のみ有効
-            var loopMatch = System.Text.RegularExpressions.Regex.Match(
-                Path.GetFileNameWithoutExtension(_clipFiles[fileIndex]),
-                @"_loop(\d+)?$",
-                System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-            _gifForceLoop = loopMatch.Success;
-            _gifLoopLimit = (loopMatch.Success && loopMatch.Groups[1].Success)
-                ? Math.Max(1, int.Parse(loopMatch.Groups[1].Value))
-                : 0;
+            // ファイル名の再生識別子（F61, v0.8.26。_loop 系は v0.8.8 から）: ファイル名末尾（拡張子除く）に並んだものだけ有効。
+            // _loop 系は再生の作り直しのたびに毎回反映する（状態を持たない）。
+            // 速度・向き・一巡再生は全体の状態を書き換えるので、このファイルに入った最初の1回だけ反映する
+            // （同じファイルの再生し直し＝フィルタ変更・再読み込み等では、再生中の操作を潰さない）
+            string     path = _clipFiles[fileIndex];
+            AnimIdent  id   = ParseAnimIdentifiers(path);
+            LeaveAnimIdent(path);
+            _gifForceLoop      = id.Loop == 1;
+            _gifLoopLimit      = id.Loop == 1 ? id.LoopN : 0;
             _gifLoopCount      = 0;
             _gifAdvancePending = false;
+            if (id.Any && _identPath == null) EnterAnimIdent(path, id);
 
-            targetImage.Source = frames[0];
-            UpdateAnimFrameInfo(1, frames.Length);
+            // 逆再生（F60）は最終フレームから始める。最終フレームがまだデコードされていない
+            // （プログレッシブ再生中の）アニメは、先頭を出したまま全フレームのデコードを待つ
+            int avail;
+            lock (_cacheLock) { _gifAvailCache.TryGetValue(fileIndex, out avail); }
+            _gifReverseStartPending = false;
+            if (_animReverse)
+            {
+                if (avail >= frames.Length) _gifFrameIndex = frames.Length - 1;
+                else                        _gifReverseStartPending = true;
+            }
+
+            targetImage.Source = frames[_gifFrameIndex];
+            UpdateAnimFrameInfo(_gifFrameIndex + 1, frames.Length);
             UpdateAnimStatusInfo();
 
             // vsync 駆動アニメ開始（DispatcherTimer より高精度）
-            _gifNextFrameTick    = Stopwatch.GetTimestamp() + MsToTicks(delays[0]);
+            _gifNextFrameTick    = Stopwatch.GetTimestamp() + AnimDelayTicks(delays[_gifFrameIndex]);
             _gifRenderingHandler = GifRendering_Tick;
             CompositionTarget.Rendering += _gifRenderingHandler;
         }
@@ -2412,9 +2893,11 @@ namespace ClipViewer
             _gifAdvancePending = false;
             _gifLoopLimit      = 0;
             _gifLoopCount      = 0;
+            _gifReverseStartPending = false;
             InfoAnimFrame.Visibility = Visibility.Collapsed;
             InfoAnimMode.Visibility  = Visibility.Collapsed;
             InfoAnimPause.Visibility = Visibility.Collapsed;
+            InfoAnimSpeed.Visibility = Visibility.Collapsed;
         }
 
         /// <summary>
@@ -2439,44 +2922,80 @@ namespace ClipViewer
             }
             if (avail <= 0) return;
 
-            int next = _gifFrameIndex + 1;
-            if (next >= frames.Length)
-            {
-                if (avail < frames.Length) return; // 最終フレーム未デコード（通常起きない）
+            // 目標時刻は「前回目標 + 次フレーム遅延」で進める（誤差蓄積防止）。
+            // ただしストールで大幅に遅れていた場合は現在時刻基準にリベースする
+            // （遅れを取り戻そうとする高速コマ飛びを防ぐ。リベース時は1フレームだけ進む）
+            long target = _gifNextFrameTick;
+            if (target < now - MsToTicks(200)) target = now;
 
-                // 1ループ完了。
-                // _loop識別子アニメ: 保留中のページ送りがあればここ（ループの切れ目）で遷移。
-                //   _loopN は規定回数の再生完了でも遷移。それ以外はループ継続。
-                // 通常アニメ: AutoAdvance モードなら自動遷移。
-                _gifLoopCount++;
-                bool advance = _gifForceLoop
-                    ? (_gifAdvancePending || (_gifLoopLimit > 0 && _gifLoopCount >= _gifLoopLimit))
-                    : (_gifPlayMode == GifPlayMode.AutoAdvance);
-                if (advance)
+            // 高速再生（F60）では1フレームの表示時間が vsync 周期より短くなるため、
+            // 期限を過ぎたフレームはまとめて進めて、表示は最後の1枚だけにする（指定どおりの速さを保つ）
+            int  idx   = _gifFrameIndex;
+            bool moved = false;
+            for (int guard = 0; guard < 64 && now + _earlyAdvanceTicks >= target; guard++)
+            {
+                int  next;
+                bool wrapped = false;
+                if (_animReverse)
                 {
-                    StopGifAnimation();
-                    NavigateNext();
-                    return;
+                    // 逆再生は最終フレームまでデコード済みでないと折り返せないので、揃うまで待つ
+                    if (avail < frames.Length) break;
+                    if (_gifReverseStartPending)
+                    {
+                        // 逆再生で開いたアニメのデコードが揃った → 最終フレームから始める（ループ完了とは数えない）
+                        _gifReverseStartPending = false;
+                        next = frames.Length - 1;
+                    }
+                    else
+                    {
+                        next = idx - 1;
+                        if (next < 0) { wrapped = true; next = frames.Length - 1; }
+                    }
                 }
-                next = 0; // Loop: 先頭フレームへ折り返し
-                UpdateAnimStatusInfo();  // _loopN の「n/N回」表示を更新（ループ毎のみ=低頻度）
-            }
-            else if (next >= avail)
-            {
-                // 次フレームが未デコード → 現フレームを維持して待つ（デコード追い付き待ちストール）
-                return;
-            }
+                else
+                {
+                    next = idx + 1;
+                    if (next >= frames.Length)
+                    {
+                        if (avail < frames.Length) break; // 最終フレーム未デコード（通常起きない）
+                        wrapped = true;
+                        next = 0;
+                    }
+                    else if (next >= avail)
+                    {
+                        // 次フレームが未デコード → 現フレームを維持して待つ（デコード追い付き待ちストール）
+                        break;
+                    }
+                }
 
-            _gifFrameIndex         = next;
-            _gifTargetImage.Source = frames[next];
-            UpdateAnimFrameInfo(next + 1, frames.Length);
+                if (wrapped)
+                {
+                    // 1ループ完了（逆再生では先頭フレームを過ぎたとき）。
+                    // _loop識別子アニメ: 保留中のページ送りがあればここ（ループの切れ目）で遷移。
+                    //   _loopN は規定回数の再生完了でも遷移。それ以外はループ継続。
+                    // 通常アニメ: AutoAdvance モードなら自動遷移。
+                    _gifLoopCount++;
+                    bool advance = _gifForceLoop
+                        ? (_gifAdvancePending || (_gifLoopLimit > 0 && _gifLoopCount >= _gifLoopLimit))
+                        : (_gifPlayMode == GifPlayMode.AutoAdvance);
+                    if (advance)
+                    {
+                        StopGifAnimation();
+                        NavigateNext();
+                        return;
+                    }
+                    UpdateAnimStatusInfo();  // _loopN の「n/N回」表示を更新（ループ毎のみ=低頻度）
+                }
 
-            // 目標時刻を「前回目標 + 次フレーム遅延」で進める（誤差蓄積防止）。
-            // ただしストールで大幅に遅れた場合は現在時刻基準にリベースする
-            // （遅延分を取り戻そうとする高速コマ飛びを防ぐ）。
-            long target = _gifNextFrameTick + MsToTicks(delays[next]);
-            if (target < now - MsToTicks(200))
-                target = now + MsToTicks(delays[next]);
+                idx    = next;
+                moved  = true;
+                target += AnimDelayTicks(delays[next]);
+            }
+            if (!moved) return;
+
+            _gifFrameIndex         = idx;
+            _gifTargetImage.Source = frames[idx];
+            UpdateAnimFrameInfo(idx + 1, frames.Length);
             _gifNextFrameTick = target;
         }
 
@@ -2484,12 +3003,265 @@ namespace ClipViewer
         private static long MsToTicks(int ms)
             => (long)((double)ms * Stopwatch.Frequency / 1000.0);
 
+        // =========================================================
+        // アニメ再生速度・逆再生（F60, v0.8.22）
+        // =========================================================
+
+        /// <summary>調整値（-250〜+250）→ 再生倍率。加速側と減速側は対称（+x と -x で逆数）。</summary>
+        private static double AnimSpeedFactor(double adj)
+            => adj >= 0 ? 1.0 + adj / 100.0 : 1.0 / (1.0 - adj / 100.0);
+
+        /// <summary>フレーム遅延（ms）を、今の再生速度での Stopwatch ticks に換算する。</summary>
+        private long AnimDelayTicks(int ms)
+            => (long)(ms * Stopwatch.Frequency / 1000.0 / AnimSpeedFactor(_animSpeedAdj));
+
+        private static string AnimSpeedText(double adj)
+        {
+            int    a    = (int)Math.Round(adj);
+            string sign = a > 0 ? "+" : a < 0 ? "−" : "±";
+            return $"再生速度: {sign}{Math.Abs(a)}%（{AnimSpeedFactor(a):0.00}倍）";
+        }
+
+        // =========================================================
+        // ファイル名の再生識別子（F61, v0.8.26）
+        // =========================================================
+
+        private struct AnimIdent
+        {
+            public bool   Any;       // 識別子が1つでもあったか
+            public int    Loop;      // 0=なし / 1=_loop・_loopN / 2=_once
+            public int    LoopN;     // _loopN の N（0=_loop＝無制限）
+            public int    Dir;       // 0=なし / +1=_forw / -1=_reve
+            public bool   HasSpeed;  // _sNNN があったか
+            public double SpeedAdj;  // _sNNN を速度の調整値（-250〜+250）に換算したもの
+        }
+
+        // 末尾の識別子1つ（拡張子を除いたファイル名に対して使う）
+        private static readonly System.Text.RegularExpressions.Regex AnimIdentTail =
+            new System.Text.RegularExpressions.Regex(@"_(loop(\d*)|once|reve|forw|s(\d+))$",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase |
+                System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+        /// <summary>
+        /// ファイル名末尾の再生識別子を読む。末尾から1つずつ剥がし、識別子でない語が出たところで止める
+        /// （末尾に並んだものだけが有効）。同じ種類が重なったら前（左）を採り、後ろを無視する。
+        /// </summary>
+        private static AnimIdent ParseAnimIdentifiers(string path)
+        {
+            var r    = new AnimIdent();
+            var toks = new List<System.Text.RegularExpressions.Match>();
+            string stem = Path.GetFileNameWithoutExtension(path) ?? "";
+            System.Text.RegularExpressions.Match m;
+            while ((m = AnimIdentTail.Match(stem)).Success)
+            {
+                toks.Add(m);
+                stem = stem.Substring(0, m.Index);
+            }
+
+            for (int i = toks.Count - 1; i >= 0; i--)  // 剥がした順の逆＝左から右へ
+            {
+                var    t    = toks[i];
+                string word = t.Groups[1].Value.ToLowerInvariant();
+                r.Any = true;
+                if (word.StartsWith("loop") || word == "once")
+                {
+                    if (r.Loop != 0) continue;
+                    if (word == "once") { r.Loop = 2; continue; }
+                    r.Loop = 1;
+                    string n = t.Groups[2].Value;
+                    r.LoopN = n.Length == 0 ? 0
+                            : n.Length > 6  ? 999999
+                            : Math.Max(1, int.Parse(n));
+                }
+                else if (word == "reve" || word == "forw")
+                {
+                    if (r.Dir == 0) r.Dir = word == "reve" ? -1 : +1;
+                }
+                else  // s数字
+                {
+                    if (r.HasSpeed) continue;
+                    string d   = t.Groups[3].Value;
+                    int    pct = d.Length > 6 ? 999999 : int.Parse(d);
+                    r.HasSpeed = true;
+                    r.SpeedAdj = PercentToSpeedAdj(pct);
+                }
+            }
+            return r;
+        }
+
+        /// <summary>
+        /// 等倍に対する%（_s150＝1.5倍）を速度の調整値へ換算する。範囲外は端に丸める
+        /// （350%超＝+250＝3.5倍、約29%未満＝−250＝1/3.5倍。ユーザー指定 2026-11-26）。
+        /// </summary>
+        private static double PercentToSpeedAdj(int pct)
+        {
+            if (pct <= 0) return -AnimSpeedMax;
+            double f   = pct / 100.0;
+            double adj = f >= 1 ? (f - 1) * 100 : -(1 / f - 1) * 100;
+            return Math.Max(-AnimSpeedMax, Math.Min(AnimSpeedMax, adj));
+        }
+
+        /// <summary>識別子付きファイルに入った: 今の状態を控えてから、識別子の指定で上書きする。</summary>
+        private void EnterAnimIdent(string path, AnimIdent id)
+        {
+            _identPath        = path;
+            _identSnapSpeed   = _animSpeedAdj;
+            _identSnapReverse = _animReverse;
+            _identSnapMode    = _gifPlayMode;
+
+            if (id.Loop == 2)  _gifPlayMode  = GifPlayMode.AutoAdvance;  // _once: Loop 設定でも1回で次へ
+            if (id.Dir  != 0)  _animReverse  = id.Dir < 0;
+            if (id.HasSpeed)   _animSpeedAdj = id.SpeedAdj;
+            _identOnceShown  = id.Loop == 2;
+            _identDirShown   = id.Dir != 0;
+            _identSpeedShown = id.HasSpeed;
+        }
+
+        /// <summary>
+        /// 識別子付きファイルから別のファイルへ移った: 控えておいた速度・向き・再生モードへ戻す
+        /// （そのファイルの間のキー操作も捨てる）。newPath が適用中のファイルと同じなら何もしない。
+        /// </summary>
+        private void LeaveAnimIdent(string newPath)
+        {
+            if (_identPath == null) return;
+            if (newPath != null && string.Equals(_identPath, newPath, StringComparison.OrdinalIgnoreCase)) return;
+
+            _identPath = null;
+            // 押し続け中なら打ち切る（押し始めの値から計算し直すので、続けると一時的な速度が戻ってきてしまう）
+            _speedUpDown = _speedDownDown = false;
+            _speedResetLatched = false;
+            _speedHoldDir      = 0;
+            StopSpeedHoldTimer();
+
+            _animSpeedAdj = _identSnapSpeed;
+            _animReverse  = _identSnapReverse;
+            _gifPlayMode  = _identSnapMode;
+            _identSpeedShown = _identDirShown = _identOnceShown = false;
+        }
+
+        /// <summary>
+        /// 再生速度の調整値を変える。再生中なら今のフレームの残り時間を新しい速度に合わせて伸縮させる
+        /// （長押しで滑らかに変えたときに、コマの切り替わりがガクつかないように）。
+        /// </summary>
+        private void SetAnimSpeed(double adj, bool notify)
+        {
+            adj = Math.Max(-AnimSpeedMax, Math.Min(AnimSpeedMax, adj));
+            int before = (int)Math.Round(_animSpeedAdj);
+
+            if (Math.Abs(adj - _animSpeedAdj) > 1e-9)
+            {
+                if (_gifRenderingHandler != null && !_gifPaused)
+                {
+                    long now    = Stopwatch.GetTimestamp();
+                    long remain = _gifNextFrameTick - now;
+                    if (remain > 0)
+                        _gifNextFrameTick = now + (long)(remain * AnimSpeedFactor(_animSpeedAdj) / AnimSpeedFactor(adj));
+                }
+                _animSpeedAdj    = adj;
+                _identSpeedShown = false;  // 利用者が変えた → もう「ファイル指定」ではない（F61）
+                UpdateAnimStatusInfo();
+            }
+
+            // 長押し中は数十ms毎に呼ばれるので、表示の数値が変わったとき（または通知が消えているとき）だけ描き直す。
+            // 端に張り付いた状態の1回押しでも、今の値を見せるために通知は出す
+            if (notify && ((int)Math.Round(adj) != before || NotifyPanel.Visibility != Visibility.Visible))
+                ShowNotification(AnimSpeedText(adj), 1.5);
+        }
+
+        /// <summary>加速（dir=+1）/ 減速（dir=-1）キーが押された。キーリピートの KeyDown は呼ばないこと。</summary>
+        private void BeginSpeedHold(int dir, Key key)
+        {
+            if (dir > 0) _speedUpDown = true; else _speedDownDown = true;
+
+            // 加速＋減速の同時押し → 通常速度に戻す。両方離すまで以降の変化は止める
+            if (_speedUpDown && _speedDownDown)
+            {
+                StopSpeedHoldTimer();
+                _speedHoldDir      = 0;
+                _speedResetLatched = true;
+                SetAnimSpeed(0, notify: false);
+                ShowNotification("再生速度: 通常（1.00倍）", 1.5);
+                return;
+            }
+            if (_speedResetLatched) return;
+
+            // 1回押しの分だけ即座に変え、押し続けていれば SpeedHoldTimer_Tick が滑らかに続ける
+            _speedHoldDir       = dir;
+            _speedHoldKey       = key;
+            _speedHoldStartAdj  = _animSpeedAdj;
+            _speedHoldStartTick = Stopwatch.GetTimestamp();
+            SetAnimSpeed(_speedHoldStartAdj + dir * _settings.AnimSpeedStep, notify: true);
+
+            if (_speedHoldTimer == null)
+            {
+                _speedHoldTimer = new DispatcherTimer(DispatcherPriority.Input) { Interval = TimeSpan.FromMilliseconds(15) };
+                _speedHoldTimer.Tick += SpeedHoldTimer_Tick;
+            }
+            _speedHoldTimer.Start();
+        }
+
+        /// <summary>加速/減速キーが離された。</summary>
+        private void EndSpeedHold(int dir)
+        {
+            if (dir > 0) _speedUpDown = false; else _speedDownDown = false;
+            if (_speedHoldDir == dir) { _speedHoldDir = 0; StopSpeedHoldTimer(); }
+            if (!_speedUpDown && !_speedDownDown)
+            {
+                _speedResetLatched = false;
+                if (_settings.AnimSpeedRemember) PersistStateNow();  // 長押し中は書かず、離した時に1回だけ保存
+            }
+        }
+
+        /// <summary>フォーカスを失ったとき等、押し続けの状態をすべて解除する。</summary>
+        private void EndAllSpeedHold()
+        {
+            bool held = _speedUpDown || _speedDownDown;
+            _speedUpDown = _speedDownDown = false;
+            _speedResetLatched = false;
+            _speedHoldDir = 0;
+            StopSpeedHoldTimer();
+            if (held && _settings.AnimSpeedRemember) PersistStateNow();
+        }
+
+        private void StopSpeedHoldTimer() => _speedHoldTimer?.Stop();
+
+        /// <summary>
+        /// 押し続け中の速度変化。押し始めの値から「刻み＋経過時間×変化率」で毎回計算し直す（誤差が積もらない）。
+        /// 変化率は「通常速度から押し始めて AnimSpeedHoldTime 秒でちょうど端に届く」ように決める
+        /// （最初の SpeedHoldDelaySec までは1回押し扱いで刻み分だけ。そこから残りを一定の速さで進む）。
+        /// </summary>
+        private void SpeedHoldTimer_Tick(object sender, EventArgs e)
+        {
+            // KeyUp を取りこぼした場合の保険（IME やフォーカス移動などで届かないことがある）
+            if (_speedHoldDir == 0) { StopSpeedHoldTimer(); return; }
+            if (!Keyboard.IsKeyDown(_speedHoldKey)) { EndSpeedHold(_speedHoldDir); return; }
+            double t = (Stopwatch.GetTimestamp() - _speedHoldStartTick) / (double)Stopwatch.Frequency;
+            if (t < SpeedHoldDelaySec) return;
+
+            double step = _settings.AnimSpeedStep;
+            double span = Math.Max(0.05, _settings.AnimSpeedHoldTime - SpeedHoldDelaySec);
+            double rate = Math.Max(0, AnimSpeedMax - step) / span;  // %/秒
+            SetAnimSpeed(_speedHoldStartAdj + _speedHoldDir * (step + rate * (t - SpeedHoldDelaySec)), notify: true);
+        }
+
+        /// <summary>逆再生 ON/OFF。再生中なら今のフレームから向きだけを変える。</summary>
+        private void ToggleAnimReverse()
+        {
+            _animReverse   = !_animReverse;
+            _identDirShown = false;  // 利用者が変えた → もう「ファイル指定」ではない（F61）
+            if (!_animReverse) _gifReverseStartPending = false;
+            ShowNotification(_animReverse ? "アニメ: 逆再生" : "アニメ: 順再生", 1.5);
+            UpdateAnimStatusInfo();
+            if (_settings.AnimSpeedRemember) PersistStateNow();
+        }
+
         /// <summary>GIF再生モードを切替える（Loop ↔ AutoAdvance）。</summary>
         private void ToggleGifMode()
         {
             _gifPlayMode = (_gifPlayMode == GifPlayMode.Loop)
                 ? GifPlayMode.AutoAdvance
                 : GifPlayMode.Loop;
+            _identOnceShown = false;  // 利用者が変えた → もう「ファイル指定」ではない（F61）
 
             ShowNotification(_gifPlayMode == GifPlayMode.Loop
                 ? "アニメ: 無限ループ"
@@ -2511,7 +3283,7 @@ namespace ClipViewer
                 lock (_cacheLock)
                 {
                     if (_gifDelayCache.TryGetValue(_gifCurrentIdx, out delays))
-                        _gifNextFrameTick = Stopwatch.GetTimestamp() + MsToTicks(delays[_gifFrameIndex]);
+                        _gifNextFrameTick = Stopwatch.GetTimestamp() + AnimDelayTicks(delays[_gifFrameIndex]);
                 }
             }
 
@@ -2520,12 +3292,14 @@ namespace ClipViewer
         }
 
         /// <summary>
-        /// アニメをコマ送り（forward=true: 前進、false: 後退）する。
+        /// アニメをコマ送り（forward=true）／コマ戻し（false）する。
+        /// 「送り」は再生の向きに進む＝逆再生中はフレーム番号が減る向きになる（v0.8.23、ユーザー指定）。
         /// 再生中の場合は自動的に一時停止してからステップする。非表示中は無視。
         /// </summary>
         private void GifStepFrame(bool forward)
         {
             if (_gifCurrentIdx < 0) return;
+            if (_animReverse) forward = !forward;
 
             BitmapSource[] frames;
             int[]          delays;
@@ -2552,7 +3326,7 @@ namespace ClipViewer
             UpdateAnimStatusInfo();  // コマ送りで自動一時停止した場合の表示追従（v0.8.8）
 
             // ステップ後に再生再開した場合の目標時刻をリセット
-            _gifNextFrameTick = Stopwatch.GetTimestamp() + MsToTicks(delays[_gifFrameIndex]);
+            _gifNextFrameTick = Stopwatch.GetTimestamp() + AnimDelayTicks(delays[_gifFrameIndex]);
         }
 
         // =========================================================
@@ -2653,6 +3427,8 @@ namespace ClipViewer
             if (_clipFiles.Count == 0) return;
 
             _currentIndex = (_currentIndex + 1) % _clipFiles.Count;
+            // ずらす前の並びで積んだ履歴は無効。残すと「戻る」で旧い組へ飛びページを取りこぼす（v0.8.18）
+            ClearNavHistory();
             ResetZoom();
             if (_displayMode == DisplayMode.Spread)
                 DisplaySpreadSingleStep();
@@ -2679,13 +3455,15 @@ namespace ClipViewer
             {
                 SpreadGrid.Visibility  = Visibility.Collapsed;
                 SingleImage.Visibility = Visibility.Visible;
-                SingleImage.Source     = LoadImage(idx);
+                SingleImage.Source     = LoadImageForDisplay(idx);
                 UpdateInfoPanel();
                 return;
             }
 
-            BitmapSource idxBmp  = LoadImage(idx);
-            BitmapSource pairBmp = (pairIdx >= 0) ? LoadImage(pairIdx) : null;
+            _spreadPhase = idx & 1;  // ずらした後の並びを以降の基準にする（v0.8.18）
+
+            BitmapSource idxBmp  = LoadImageForDisplay(idx);
+            BitmapSource pairBmp = (pairIdx >= 0) ? LoadImageForDisplay(pairIdx) : null;
 
             SpreadGrid.Visibility  = Visibility.Visible;
             SingleImage.Visibility = Visibility.Collapsed;
@@ -2753,20 +3531,42 @@ namespace ClipViewer
 
             // 回転時FIT補正（v0.8.3）: 90/270°回転時は縦横が入れ替わるため、
             // 回転後の見た目サイズがビューポートに収まる（かつ最大化される）倍率を掛ける。
-            // 単ページ表示のみ対象（見開きの全体回転は従来どおり補正なし）。
-            double k = 1.0;
-            if ((_rotationAngle == 90 || _rotationAngle == 270)
-                && SingleImage.Visibility == Visibility.Visible
-                && SingleImage.ActualWidth  > 0 && SingleImage.ActualHeight > 0
-                && ActualWidth > 0 && ActualHeight > 0)
-            {
-                k = Math.Min(ActualWidth  / SingleImage.ActualHeight,
-                             ActualHeight / SingleImage.ActualWidth);
-            }
+            double k = ComputeRotateFitFactor();
             RotateFitScale.ScaleX = k;
             RotateFitScale.ScaleY = k;
 
             UpdateTransformInfo();  // 回転・反転ステータス表示を追従（v0.8.5）
+            if (_infoMode != InfoDisplayMode.Off)
+                InfoZoom.Text = BuildZoomText(GetInfoTargetIndex());  // Fit の実倍率は回転補正込み（v0.8.28）
+        }
+
+        /// <summary>
+        /// 90/270°回転時の FIT 補正倍率（それ以外・寸法未確定なら 1.0）。
+        /// 単ページ: 画像の幅と高さを入れ替えて画面に収める。
+        /// 見開き（v0.8.28 で対象に追加。従来は補正なしで、縦長2枚が細い帯のまま回っていた）:
+        /// 左右の画像は画面中央を境に並び、回転も中央基準なので、回転後に要る大きさは
+        /// 横 = 高さの大きい方、縦 = 2 × 幅の大きい方（左右の幅が違う・片側が空でも中央からはみ出さない）。
+        /// </summary>
+        private double ComputeRotateFitFactor()
+        {
+            if (_rotationAngle != 90 && _rotationAngle != 270) return 1.0;
+            if (ActualWidth <= 0 || ActualHeight <= 0) return 1.0;
+
+            double w, h;
+            if (SingleImage.Visibility == Visibility.Visible)
+            {
+                w = SingleImage.ActualWidth;
+                h = SingleImage.ActualHeight;
+            }
+            else if (SpreadGrid.Visibility == Visibility.Visible)
+            {
+                w = 2.0 * Math.Max(LeftImage.ActualWidth, RightImage.ActualWidth);
+                h = Math.Max(LeftImage.ActualHeight, RightImage.ActualHeight);
+            }
+            else return 1.0;
+
+            if (w <= 0 || h <= 0) return 1.0;
+            return Math.Min(ActualWidth / h, ActualHeight / w);
         }
 
         /// <summary>
@@ -2852,6 +3652,7 @@ namespace ClipViewer
         {
             _bindingDirection = (_bindingDirection == BindingDirection.Right)
                 ? BindingDirection.Left : BindingDirection.Right;
+            _bindingBeforeBook = null;  // 手で切り替えた向きは利用者の選択として保存する（本の指定の一時上書きを解除）
             DisplayCurrent();
             PersistStateNow();
         }
@@ -2883,13 +3684,13 @@ namespace ClipViewer
 
         private void ToggleFirstSingle()
         {
-            bool turningOn = !_firstSingle;  // トグル後に ON になるか
+            // v0.8.18 改定: この機能が作用するのは先頭ページ表示時のみ。
+            // 現在の並び（アンカー・位相）には触らない。先頭ページ表示中だけ見た目が変わる。
             _firstSingle = !_firstSingle;
             ClearNavHistory();
-            // OFF→ON: preferForward=true（前進補正）で往復トグルのドリフトをキャンセル
-            // ON→OFF: preferForward=false（後退補正、既定）
-            NormalizeAnchor(preferForward: turningOn);
             DisplayCurrent();
+            // 先頭以外では見た目が変わらないので、切り替わったことを通知で示す
+            ShowNotification(_firstSingle ? "先頭単独表示: ON" : "先頭単独表示: OFF");
             PersistStateNow();
         }
 
@@ -2919,6 +3720,69 @@ namespace ClipViewer
             Width  = target.Bounds.Width  * dpiX;
             Height = target.Bounds.Height * dpiY;
             WindowState = WindowState.Maximized;
+        }
+
+        /// <summary>
+        /// ウィンドウが今乗っているモニタの番号（AllScreens のインデックス）。特定できなければ -1。
+        /// </summary>
+        private int CurrentScreenIndex()
+        {
+            try
+            {
+                IntPtr hwnd = new System.Windows.Interop.WindowInteropHelper(this).Handle;
+                if (hwnd == IntPtr.Zero) return -1;
+                string name = WinForms.Screen.FromHandle(hwnd).DeviceName;
+                var screens = WinForms.Screen.AllScreens;
+                for (int i = 0; i < screens.Length; i++)
+                    if (screens[i].DeviceName == name) return i;
+            }
+            catch { /* 取得できなければ未記録扱い */ }
+            return -1;
+        }
+
+        /// <summary>
+        /// フルスクリーン化に使うモニタ番号（v0.8.13）。
+        /// 前回終了時のモニタ（[State] LastScreen）を優先し、モニタ構成が変わって
+        /// 無効になっていれば [Settings] TargetScreen へフォールバックする。
+        /// </summary>
+        private int EffectiveScreenIndex()
+        {
+            int count = WinForms.Screen.AllScreens.Length;
+            if (_settings.LastScreen >= 0 && _settings.LastScreen < count)
+                return _settings.LastScreen;
+            return _settings.TargetScreen;
+        }
+
+        /// <summary>
+        /// 復元したウィンドウ位置がどのモニタにも掛かっていない場合に、画面内へ引き戻す（v0.8.13）。
+        /// サブモニタを外した状態で起動すると、前回位置が仮想デスクトップ外になって
+        /// ウィンドウが見えなくなるのを防ぐ。
+        /// </summary>
+        private void EnsureWindowedPositionVisible()
+        {
+            var source = PresentationSource.FromVisual(this);
+            double sx = 1.0, sy = 1.0;
+            if (source?.CompositionTarget != null)
+            {
+                sx = source.CompositionTarget.TransformToDevice.M11;
+                sy = source.CompositionTarget.TransformToDevice.M22;
+            }
+            if (sx <= 0 || sy <= 0) return;
+
+            var rect = new System.Drawing.Rectangle(
+                (int)Math.Round(Left   * sx), (int)Math.Round(Top    * sy),
+                Math.Max(1, (int)Math.Round(Width * sx)), Math.Max(1, (int)Math.Round(Height * sy)));
+
+            foreach (var s in WinForms.Screen.AllScreens)
+                if (s.WorkingArea.IntersectsWith(rect)) return;  // どこかのモニタに掛かっていればそのまま
+
+            var screens = WinForms.Screen.AllScreens;
+            int idx = EffectiveScreenIndex();
+            var fallback = (idx >= 0 && idx < screens.Length) ? screens[idx] : WinForms.Screen.PrimaryScreen;
+            Left = fallback.WorkingArea.Left / sx + 40;
+            Top  = fallback.WorkingArea.Top  / sy + 40;
+            _windowedLeft = Left;
+            _windowedTop  = Top;
         }
 
         // =========================================================
@@ -3027,6 +3891,7 @@ namespace ClipViewer
                         ClearImageCaches();
                         ClearNavHistory();
                         _currentIndex = 0;
+                        ResetSpreadPhase();
                         ResetZoom();
                         SeekFirstValid();
                         return;
@@ -3059,9 +3924,20 @@ namespace ClipViewer
                 a => string.Equals(Path.GetFullPath(a),
                                    Path.GetFullPath(_currentArchivePath),
                                    StringComparison.OrdinalIgnoreCase));
-            if (pos < 0) return;
-
-            int newPos = next ? pos + 1 : pos - 1;
+            int newPos;
+            if (pos >= 0)
+            {
+                newPos = next ? pos + 1 : pos - 1;
+            }
+            else
+            {
+                // 開いている間に名前変更・移動・削除されて見当たらない（v0.8.27）:
+                // 元の名前が並んでいた位置を基準に前後を決める（パスの前置きの違いを避けてファイル名で比べる）
+                string curName = Path.GetFileName(_currentArchivePath);
+                int ins = archives.FindIndex(a => NaturalSort.Comparer(Path.GetFileName(a), curName) > 0);
+                if (ins < 0) ins = archives.Count;
+                newPos = next ? ins : ins - 1;
+            }
             if (next  && newPos >= archives.Count) { ShowNotification("最後のアーカイブです"); return; }
             if (!next && newPos < 0)               { ShowNotification("最初のアーカイブです"); return; }
 
@@ -3106,13 +3982,217 @@ namespace ClipViewer
 
             try
             {
-                EnsureExtracted(_clipFiles[targetIdx]);  // 遅延展開ZIPのエントリなら実体化（v0.8.4）
-                Process.Start(_settings.ExternalEditor, $"\"{_clipFiles[targetIdx]}\"");
+                string src = _clipFiles[targetIdx];
+                EnsureExtracted(src);  // 遅延展開ZIPのエントリなら実体化（v0.8.4）
+
+                // アーカイブ内画像をそのまま渡すと、エディタでの保存先が %TEMP% 配下＝
+                // ClipViewer が消すフォルダになり、編集結果が後で黙って失われる。
+                // 参照元アーカイブと同じフォルダへ実体を書き出してから渡す（F57, v0.8.15）
+                bool   exported = (_currentArchivePath != null);
+                string path     = exported ? ExportForEditing(src) : src;
+                if (path == null) return;  // 書き出し失敗（通知済み）
+
+                Process.Start(_settings.ExternalEditor, $"\"{path}\"");
+
+                if (exported) ScheduleExportCleanup(path);
             }
             catch
             {
                 ShowNotification("エラー：外部エディタの起動に失敗しました");
             }
+        }
+
+        // =========================================================
+        // アーカイブ内画像の編集用書き出し（F57, v0.8.15）
+        //
+        // 「エディタが読み込み終わるまでは実体を生かし、その後は自動で片付ける」方針。
+        // 削除はゴミ箱送り（SHFileOperation の FOF_ALLOWUNDO）。
+        // =========================================================
+
+        /// <summary>書き出したファイルと、その直後の状態（変更検出用）。</summary>
+        private class PendingExport
+        {
+            public string   Path;
+            public long     Size;
+            public DateTime WriteUtc;
+        }
+
+        private readonly List<PendingExport> _pendingExports = new List<PendingExport>();
+        private readonly object              _exportLock     = new object();
+
+        /// <summary>
+        /// アーカイブ内画像を編集用にアーカイブと同じフォルダへ書き出し、そのパスを返す。
+        /// 命名は `&lt;元の名前&gt;_export&lt;拡張子&gt;`（例: `001_export.png`）。
+        /// 接頭辞ではなく接尾辞にしてあるのは、`_` 始まりだとフォルダ先頭に居座って邪魔だったため。
+        /// 識別子自体は残す＝クラッシュ等で残った書き出しファイルを目視で見分けられるようにするため
+        /// （自動削除の追跡は `_pendingExports` のメモリ上のみで、起動時スイープが無い）。
+        /// **同名ファイルが既にあればエラーで中止**（上書きも流用もしない）。失敗時は通知して null。
+        /// </summary>
+        private string ExportForEditing(string tempPath)
+        {
+            try
+            {
+                string dir = Path.GetDirectoryName(_currentArchivePath);
+                if (string.IsNullOrEmpty(dir))
+                {
+                    ShowNotification("エラー：アーカイブの場所を特定できません");
+                    return null;
+                }
+
+                string name = Path.GetFileNameWithoutExtension(tempPath) + "_export" + Path.GetExtension(tempPath);
+                string dest = Path.Combine(dir, name);
+
+                if (File.Exists(LongPath.Fix(dest)))
+                {
+                    ShowNotification($"エラー：{name} が既に存在します");
+                    return null;
+                }
+
+                File.Copy(LongPath.Fix(tempPath), LongPath.Fix(dest), overwrite: false);
+                ShowNotification($"編集用に書き出しました: {name}", 1.5);
+                return dest;
+            }
+            catch
+            {
+                // 書き込み不可（読み取り専用メディア・権限なし等）
+                ShowNotification("エラー：編集用ファイルを書き出せませんでした");
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// 書き出したファイルの自動削除を予約する。
+        /// エディタのプロセスを1秒間隔・最大30秒で探し、確認できたら
+        /// `ExportCleanupDelay` 秒後にゴミ箱へ送る。確認できなければ削除しない。
+        /// </summary>
+        private void ScheduleExportCleanup(string exportPath)
+        {
+            PendingExport pending;
+            try
+            {
+                var fi = new FileInfo(LongPath.Fix(exportPath));
+                pending = new PendingExport
+                {
+                    Path     = exportPath,
+                    Size     = fi.Length,
+                    WriteUtc = fi.LastWriteTimeUtc,
+                };
+            }
+            catch { return; }
+
+            int delay = _settings.ExportCleanupDelay;
+            if (delay < 0) return;  // -1 = 自動削除しない（終了時にも対象にしない）
+
+            lock (_exportLock) { _pendingExports.Add(pending); }
+
+            string editorName = Path.GetFileNameWithoutExtension(_settings.ExternalEditor);
+            Task.Run(async () =>
+            {
+                // ① エディタの起動確認。CSP のように「起動済なら既存インスタンスへ渡して
+                //    自分は終了する」型があるため、Process.Start の戻り値ではなく実行ファイル名で探す
+                bool running = false;
+                for (int i = 0; i < 30; i++)
+                {
+                    if (IsProcessRunning(editorName)) { running = true; break; }
+                    await Task.Delay(1000);
+                }
+                if (!running)
+                {
+                    // 起動を確認できない＝渡せていない可能性がある。消さずに残す
+                    lock (_exportLock) { _pendingExports.Remove(pending); }
+                    return;
+                }
+
+                if (delay > 0) await Task.Delay(delay * 1000);
+                TryCleanupExport(pending);
+            });
+        }
+
+        /// <summary>指定した実行ファイル名（拡張子なし）のプロセスが動いているか。</summary>
+        private static bool IsProcessRunning(string exeNameWithoutExtension)
+        {
+            if (string.IsNullOrEmpty(exeNameWithoutExtension)) return false;
+            Process[] procs = null;
+            try
+            {
+                procs = Process.GetProcessesByName(exeNameWithoutExtension);
+                return procs.Length > 0;
+            }
+            catch { return false; }
+            finally
+            {
+                if (procs != null) foreach (var p in procs) p.Dispose();
+            }
+        }
+
+        /// <summary>
+        /// 書き出しファイルをゴミ箱へ送る。ただし**書き出した後に中身が変わっていたら残す**
+        /// （エディタから上書き保存された＝生きた成果物とみなす）。
+        /// </summary>
+        private void TryCleanupExport(PendingExport pending)
+        {
+            lock (_exportLock)
+            {
+                if (!_pendingExports.Remove(pending)) return;  // 既に処理済み
+            }
+            try
+            {
+                string fixedPath = LongPath.Fix(pending.Path);
+                if (!File.Exists(fixedPath)) return;
+
+                var fi = new FileInfo(fixedPath);
+                if (fi.Length != pending.Size || fi.LastWriteTimeUtc != pending.WriteUtc)
+                    return;  // 編集されている → 消さない
+
+                RecycleFile(pending.Path);
+            }
+            catch { /* 削除失敗は放置（次回以降の手動整理に任せる） */ }
+        }
+
+        /// <summary>終了時に、未処理の書き出しファイルをまとめて処理する。</summary>
+        private void CleanupPendingExports()
+        {
+            PendingExport[] rest;
+            lock (_exportLock) { rest = _pendingExports.ToArray(); }
+            foreach (var p in rest) TryCleanupExport(p);
+        }
+
+        // ---- ゴミ箱送り（SHFileOperation）----
+        // VB の FileSystem.DeleteFile はエラー時にダイアログを出すため、背景処理には使えない
+        // （モーダルダイアログでアプリが止まる）。FOF_NOERRORUI で完全に無音にする。
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct SHFILEOPSTRUCT
+        {
+            public IntPtr hwnd;
+            public uint   wFunc;
+            public string pFrom;
+            public string pTo;
+            public ushort fFlags;
+            public bool   fAnyOperationsAborted;
+            public IntPtr hNameMappings;
+            public string lpszProgressTitle;
+        }
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        private static extern int SHFileOperation(ref SHFILEOPSTRUCT lpFileOp);
+
+        private const uint   FO_DELETE          = 0x0003;
+        private const ushort FOF_SILENT         = 0x0004;
+        private const ushort FOF_NOCONFIRMATION = 0x0010;
+        private const ushort FOF_ALLOWUNDO      = 0x0040;
+        private const ushort FOF_NOERRORUI      = 0x0400;
+
+        /// <summary>ファイルを無音でゴミ箱へ送る（確認・エラーダイアログとも出さない）。</summary>
+        private static void RecycleFile(string path)
+        {
+            var op = new SHFILEOPSTRUCT
+            {
+                wFunc  = FO_DELETE,
+                pFrom  = path + "\0\0",   // ダブルNULL終端が必要
+                fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI,
+            };
+            SHFileOperation(ref op);
         }
 
         // F27: ファイルを SaveDirectory にコピー（Insert）
@@ -3154,11 +4234,20 @@ namespace ClipViewer
 
             string sourcePath = _clipFiles[_currentIndex];
 
-            // 前回の保存先（SaveDirectory）をダイアログの初期ディレクトリに使用
-            string initDir = (!string.IsNullOrWhiteSpace(_settings.SaveDirectory)
-                              && Directory.Exists(_settings.SaveDirectory))
-                           ? _settings.SaveDirectory
-                           : Environment.GetFolderPath(Environment.SpecialFolder.MyPictures);
+            // 初期ディレクトリ = 表示中画像のある場所。アーカイブ時はアーカイブ本体のある場所。
+            // アーカイブ内画像は _clipFiles[idx] が %TEMP% 展開先なので、
+            // アーカイブのパスからフォルダを求める（v0.8.18）。
+            // srcDir が無効なときのみ、前回の保存先 → マイピクチャの順でフォールバック。
+            string srcDir = (_currentArchivePath != null)
+                          ? Path.GetDirectoryName(_currentArchivePath)
+                          : Path.GetDirectoryName(sourcePath);
+
+            string initDir =
+                  (!string.IsNullOrWhiteSpace(srcDir) && Directory.Exists(srcDir))
+                      ? srcDir
+                : (!string.IsNullOrWhiteSpace(_settings.SaveDirectory) && Directory.Exists(_settings.SaveDirectory))
+                      ? _settings.SaveDirectory
+                      : Environment.GetFolderPath(Environment.SpecialFolder.MyPictures);
 
             var dlg = new Microsoft.Win32.SaveFileDialog
             {
@@ -3348,18 +4437,30 @@ namespace ClipViewer
         {
             if (_isFullscreen)
             {
-                ApplyTargetScreen(_settings.TargetScreen);
+                // 前回終了時のモニタを優先して復元する（v0.8.13。従来は常に TargetScreen だったため
+                // サブモニタで使っていてもメインモニタに戻っていた）
+                ApplyTargetScreen(EffectiveScreenIndex());
             }
             else
             {
+                // ini の値を控えてから適用する（WindowState を変えると
+                // LocationChanged/SizeChanged が既定位置で発火して _windowed* を潰すため。v0.8.13）
+                double left = _settings.LastWindowedLeft,  top    = _settings.LastWindowedTop;
+                double w    = _settings.LastWindowedWidth, height = _settings.LastWindowedHeight;
+
                 WindowStyle = WindowStyle.SingleBorderWindow;
                 WindowState = WindowState.Normal;
-                Left        = _windowedLeft;
-                Top         = _windowedTop;
-                Width       = _windowedWidth;
-                Height      = _windowedHeight;
+                Left        = left;
+                Top         = top;
+                Width       = w;
+                Height      = height;
                 Cursor      = Cursors.Arrow;
+
+                _windowedLeft  = left; _windowedTop    = top;
+                _windowedWidth = w;    _windowedHeight = height;
+                EnsureWindowedPositionVisible();  // モニタ構成が変わっていた場合の救済（v0.8.13）
             }
+            _windowPosRestored = true;  // ここから先の移動・リサイズは記憶対象
 
             // 表示領域が確定したのでフィルタパイプラインを有効化（F49/F50）。
             // コンストラクタ時点では ActualWidth=0 のため初回表示はフィルタなし → ここで適用し直す。
@@ -3369,13 +4470,17 @@ namespace ClipViewer
             StartPrefetchSmart();  // ウィンドウ表示が済んでから先読み開始（アニメデコード中は保留）
             StartupLog("Window_Loaded 完了（起動シーケンス終了）");
 
+            // キー重複の点検と、ini の保存の監視（即時反映）を始める（v0.8.24）
+            CheckKeyConflicts();
+            StartIniWatcher();
+
             // 強制終了などで残った古い一時展開フォルダを背景で掃除（v0.8.4）
             Task.Run(new Action(CleanupStaleTempDirs));
         }
 
         private void Window_LocationChanged(object sender, EventArgs e)
         {
-            if (!_isFullscreen)
+            if (!_isFullscreen && _windowPosRestored)
             {
                 _windowedLeft = Left;
                 _windowedTop  = Top;
@@ -3384,7 +4489,7 @@ namespace ClipViewer
 
         private void Window_SizeChanged(object sender, SizeChangedEventArgs e)
         {
-            if (!_isFullscreen)
+            if (!_isFullscreen && _windowPosRestored)
             {
                 _windowedWidth  = Width;
                 _windowedHeight = Height;
@@ -3404,7 +4509,10 @@ namespace ClipViewer
         private void Window_Closing(object sender, CancelEventArgs e)
         {
             _prefetchCts?.Cancel();
+            try { _iniWatcher?.Dispose(); } catch { }  // 終了処理中の自己書き込みに反応させない（v0.8.24）
+            _iniWatcher = null;
             SaveArchivePosition();  // アーカイブ閲覧中なら表示位置を記録（F52）
+            CleanupPendingExports();  // 未処理の編集用書き出しを片付ける（F57, v0.8.15）
             CleanupTempDir();
             // 非アクティブのまま閉じられた場合（タスクバーから閉じる等）でも、
             // 起動中に外部編集された ini を取り込んでから保存する（上書き消失防止）
@@ -3423,31 +4531,42 @@ namespace ClipViewer
             TryReloadIniConfig(notify: true);
         }
 
-        private void TryReloadIniConfig(bool notify)
+        /// <summary>外部で変更された ini を読み直して反映する。読めなかった（書き込み途中等）ときだけ false。</summary>
+        private bool TryReloadIniConfig(bool notify)
         {
-            if (!IniFileManager.HasExternalChange()) return;
+            if (!IniFileManager.HasExternalChange()) return true;
             AppSettings fresh = IniFileManager.TryParseForReload();
-            if (fresh == null) return;  // 読取失敗（書き込み途中等）は現状維持。次のアクティブ化で再試行
+            if (fresh == null) return false;  // 読取失敗（書き込み途中等）は現状維持。呼び出し側が再試行する
 
             _settings = fresh;
             SyncStateToSettings();  // [State] は実行中の値で上書き（外部編集の反映対象は設定セクションのみ）
             ApplyFilterToggle();    // フィルタ設定が変わっていれば背景で再生成（署名不変なら no-op）
             if (notify) ShowNotification("iniの変更を読み込みました", 1.5);
+            CheckKeyConflicts();    // 重複があれば警告を出し、直っていれば消す（v0.8.24）
+            return true;
         }
 
         /// <summary>現在の動作状態を _settings の [State] へ反映する。</summary>
         private void SyncStateToSettings()
         {
             _settings.LastMode           = _displayMode;
-            _settings.LastBinding        = _bindingDirection;
+            // EPUB/PDF の指定で一時的に向きを変えている間は、利用者自身の向きを保存する（非永続、v0.8.21 修正）
+            _settings.LastBinding        = _bindingBeforeBook ?? _bindingDirection;
             _settings.LastInfoMode       = _infoMode;
             _settings.LastFirstSingle    = _firstSingle;
-            _settings.LastGifPlayMode    = _gifPlayMode;
+            // 再生識別子付きファイルを見ている間は、入る前に控えた値を保存する（ファイル指定・一時操作は残さない、F61）
+            bool ident = _identPath != null;
+            _settings.LastGifPlayMode    = ident ? _identSnapMode    : _gifPlayMode;
+            _settings.LastAnimSpeed      = Math.Round(ident ? _identSnapSpeed : _animSpeedAdj, 1);
+            _settings.LastAnimReverse    = ident ? _identSnapReverse : _animReverse;
             _settings.LastIsFullscreen   = _isFullscreen;
             _settings.LastWindowedLeft   = _windowedLeft;
             _settings.LastWindowedTop    = _windowedTop;
             _settings.LastWindowedWidth  = _windowedWidth;
             _settings.LastWindowedHeight = _windowedHeight;
+            // 表示中のモニタを記録（v0.8.13）。取得できないときは前回値を残す
+            int screen = CurrentScreenIndex();
+            if (screen >= 0) _settings.LastScreen = screen;
         }
 
         /// <summary>
@@ -3498,11 +4617,15 @@ namespace ClipViewer
 
         private void Window_MouseMove(object sender, MouseEventArgs e)
         {
-            // シークバーの出現/退場（クライアント領域下端50pxゾーン、F51 / v0.8.8改善）
+            // シークバーの出現/退場（クライアント領域下端から高さ SeekBarZonePercent %、F51 / v0.8.20）
             // Window.ActualHeight はウィンドウモードだとタイトルバー等の非クライアント領域を
-            // 含むため判定線が見た目より下にずれる。クライアント領域（RootGrid）基準で判定する
+            // 含むため判定線が見た目より下にずれる。クライアント領域（RootGrid）基準で判定する。
+            // _settings を毎回参照するので ini の自動再読み込み（F54）にもそのまま追従する
             if (!_isDragging && !_seekDragging)
-                SetSeekBarVisible(e.GetPosition(RootGrid).Y >= RootGrid.ActualHeight - 50);
+            {
+                double zone = RootGrid.ActualHeight * _settings.SeekBarZonePercent / 100.0;
+                SetSeekBarVisible(e.GetPosition(RootGrid).Y >= RootGrid.ActualHeight - zone);
+            }
 
             if (!_isDragging) return;
 
@@ -3717,6 +4840,10 @@ namespace ClipViewer
                 ["GifPausePlay"]      = ToggleGifPausePlay,
                 ["GifStepForward"]    = () => GifStepFrame(forward: true),
                 ["GifStepBackward"]   = () => GifStepFrame(forward: false),
+                // マウスボタンに割り当てた場合は1回押しの刻みだけ（押し続け・同時押しはキーボードのみ）
+                ["AnimSpeedUp"]       = () => SetAnimSpeed(_animSpeedAdj + _settings.AnimSpeedStep, notify: true),
+                ["AnimSpeedDown"]     = () => SetAnimSpeed(_animSpeedAdj - _settings.AnimSpeedStep, notify: true),
+                ["ToggleAnimReverse"] = ToggleAnimReverse,
                 ["CopyToClipboard"]   = CopyToClipboard,
                 ["SaveFileAs"]        = SaveCurrentFileAs,
                 ["RotateRight"]       = RotateRight,
@@ -3738,6 +4865,14 @@ namespace ClipViewer
             AppSettings s    = _settings;
             bool        ctrl = (Keyboard.Modifiers & ModifierKeys.Control) != 0;
             bool        alt  = (Keyboard.Modifiers & ModifierKeys.Alt)     != 0;
+
+            // キー重複の警告（v0.8.24）が出ている間: ini を開くキーは最優先で ini を開く（そのキー自体が重複していても）。
+            // それ以外のキーは警告を消したうえで通常どおり処理する（修飾キー単独では消さない）
+            if (ConflictPanel.Visibility == Visibility.Visible)
+            {
+                if (s.OpenIniFile.Contains(k)) { OpenIniFile(); e.Handled = true; return; }
+                if (!IsModifierKey(k)) HideConflictWarning();
+            }
 
             if      (ctrl && k == Key.E)                   OpenExternalEditor();
             else if (ctrl && s.CopyToClipboard.Contains(k)) CopyToClipboard();
@@ -3779,6 +4914,10 @@ namespace ClipViewer
             else if (s.GifPausePlay.Contains(k))         ToggleGifPausePlay();
             else if (s.GifStepForward.Contains(k))       GifStepFrame(forward: true);
             else if (s.GifStepBackward.Contains(k))      GifStepFrame(forward: false);
+            // 再生速度（F60）: 押し続けはキーリピートではなく KeyDown〜KeyUp の時間で扱うので、リピートは捨てる
+            else if (s.AnimSpeedUp.Contains(k))          { if (!e.IsRepeat) BeginSpeedHold(+1, k); }
+            else if (s.AnimSpeedDown.Contains(k))        { if (!e.IsRepeat) BeginSpeedHold(-1, k); }
+            else if (s.ToggleAnimReverse.Contains(k))    ToggleAnimReverse();
             else if (s.ToggleMoireFilter.Contains(k))    ToggleMoireFilter();
             else if (s.ToggleSharpen.Contains(k))        ToggleSharpen();
             else if (s.ToggleArchiveHistory.Contains(k)) ToggleArchiveHistory();
@@ -3790,6 +4929,103 @@ namespace ClipViewer
             // 実害だけが残る）。F10 割り当てを機能させるため常に消費する（v0.8.10）。
             // Alt+F4 等のシステム操作を潰さないよう、Key.System 全般ではなく F10 に限定する
             if (k == Key.F10) e.Handled = true;
+        }
+
+        private static bool IsModifierKey(Key k)
+            => k == Key.LeftCtrl || k == Key.RightCtrl || k == Key.LeftAlt || k == Key.RightAlt
+            || k == Key.LeftShift || k == Key.RightShift || k == Key.LWin || k == Key.RWin || k == Key.System;
+
+        // =========================================================
+        // キー重複の警告（v0.8.24）
+        // 起動時と、ini の保存を検知して読み直したときに調べ、重複があれば画面中央に出す。
+        // 直して保存すれば消える／何かキーを押せば一旦消える（次の保存・次の起動でまだ重複があれば再表示）
+        // =========================================================
+
+        private void CheckKeyConflicts()
+        {
+            var conflicts = KeyBindingTable.FindConflicts(_settings);
+            if (conflicts.Count == 0) { HideConflictWarning(); return; }
+
+            const int max = 5;
+            var sb = new StringBuilder();
+            foreach (string c in conflicts.Take(max)) sb.AppendLine(c);
+            if (conflicts.Count > max) sb.AppendLine($"ほか {conflicts.Count - max} 件");
+
+            Key openKey = _settings.OpenIniFile.FirstOrDefault(x => x != Key.None);
+            if (openKey != Key.None)
+                sb.Append($"{openKey} を押すと設定ファイルが開きます。");
+            else
+                sb.Append("設定ファイルを開くキーが未割り当てです。次のファイルを直接開いて直してください。\n"
+                        + Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "ClipViewer.ini"));
+
+            ConflictText.Text        = sb.ToString();
+            ConflictPanel.Visibility = Visibility.Visible;
+            StartupLog($"キー重複 {conflicts.Count} 件を警告");
+        }
+
+        private void HideConflictWarning() => ConflictPanel.Visibility = Visibility.Collapsed;
+
+        // =========================================================
+        // ini の保存を検知して即時反映（v0.8.24）
+        // 従来のウィンドウ復帰時の確認（Window_Activated）は保険として残す
+        // =========================================================
+
+        private FileSystemWatcher _iniWatcher;
+        private DispatcherTimer   _iniDebounce;
+        private int               _iniRetry;
+
+        private void StartIniWatcher()
+        {
+            try
+            {
+                _iniWatcher = new FileSystemWatcher(AppDomain.CurrentDomain.BaseDirectory, "ClipViewer.ini")
+                {
+                    NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.Size,
+                    IncludeSubdirectories = false,
+                };
+                // 通知は別スレッドから来るので UI スレッドへ渡す。1回の保存で何度も来る
+                // （一時ファイルに書いてから差し替えるエディタもある）ので、最後の通知から 0.3秒待って1回だけ読む
+                _iniWatcher.Changed += (s, e) => Dispatcher.BeginInvoke(new Action(() => KickIniReload(resetRetry: true)));
+                _iniWatcher.Created += (s, e) => Dispatcher.BeginInvoke(new Action(() => KickIniReload(resetRetry: true)));
+                _iniWatcher.Renamed += (s, e) => Dispatcher.BeginInvoke(new Action(() => KickIniReload(resetRetry: true)));
+                _iniWatcher.EnableRaisingEvents = true;
+            }
+            catch
+            {
+                // 監視できない環境（ネットワークドライブ等）では従来のウィンドウ復帰時の確認だけで動く
+                _iniWatcher = null;
+            }
+        }
+
+        private void KickIniReload(bool resetRetry)
+        {
+            if (resetRetry) _iniRetry = 0;
+            if (_iniDebounce == null)
+            {
+                _iniDebounce = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(300) };
+                _iniDebounce.Tick += (s, e) => { _iniDebounce.Stop(); ReloadIniFromWatcher(); };
+            }
+            _iniDebounce.Stop();
+            _iniDebounce.Start();
+        }
+
+        private void ReloadIniFromWatcher()
+        {
+            // 自分自身の書き込み（状態保存）は更新時刻が一致するので何もしない
+            if (!IniFileManager.HasExternalChange()) return;
+            if (!TryReloadIniConfig(notify: true))
+            {
+                // 書き込み途中などで読めなかった → 少し後にやり直す（最大5回）
+                if (++_iniRetry <= 5) KickIniReload(resetRetry: false);
+            }
+        }
+
+        private void Window_KeyUp(object sender, KeyEventArgs e)
+        {
+            // 再生速度キー（F60）の押し続け終了。同時押しリセットの解除判定にも使う
+            Key k = (e.Key == Key.System) ? e.SystemKey : e.Key;
+            if (_settings.AnimSpeedUp.Contains(k)   && _speedUpDown)   EndSpeedHold(+1);
+            if (_settings.AnimSpeedDown.Contains(k) && _speedDownDown) EndSpeedHold(-1);
         }
     }
 }

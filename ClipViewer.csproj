@@ -43,6 +43,7 @@
     <Reference Include="System.IO.Compression.FileSystem" />
     <Reference Include="System.Windows.Forms" />
     <Reference Include="System.Xml" />
+    <Reference Include="System.Xml.Linq" />
     <Reference Include="System.Xaml" />
     <Reference Include="Microsoft.CSharp" />
     <Reference Include="Microsoft.VisualBasic" />
@@ -66,6 +67,7 @@
       <DependentUpon>App.xaml</DependentUpon>
       <SubType>Code</SubType>
     </Compile>
+    <Compile Include="AppInfo.cs" />
     <Compile Include="AppSettings.cs" />
     <Compile Include="Properties\AssemblyInfo.cs" />
     <Compile Include="ClipFileReader.cs" />
@@ -73,6 +75,9 @@
     <Compile Include="IniFileManager.cs" />
     <Compile Include="ImageFilters.cs" />
     <Compile Include="ArchiveHistory.cs" />
+    <Compile Include="EpubReader.cs" />
+    <Compile Include="PdfImageSource.cs" />
+    <Compile Include="KeyBindingTable.cs" />
     <Compile Include="MainWindow.xaml.cs">
       <DependentUpon>MainWindow.xaml</DependentUpon>
       <SubType>Code</SubType>
@@ -80,6 +85,21 @@
     <Compile Include="NaturalSort.cs" />
     <Compile Include="LongPath.cs" />
     <None Include="App.config" />
+  </ItemGroup>
+  <!-- アニメWebPデコード用のネイティブDLL（libwebp、BSD 3-Clause）。ビルド出力の直下へコピーする -->
+  <ItemGroup>
+    <None Include="libs\libwebp.dll">
+      <Link>libwebp.dll</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="libs\libwebpdemux.dll">
+      <Link>libwebpdemux.dll</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="libs\libsharpyuv.dll">
+      <Link>libsharpyuv.dll</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
   </ItemGroup>
   <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
   <!-- SQLite.Interop.dll をビルド出力の x86/x64 サブフォルダにコピー -->

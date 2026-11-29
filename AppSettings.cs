@@ -22,11 +22,12 @@ namespace ClipViewer
         public Key[] NextPage          { get; set; } = new[] { Key.Left };
         public Key[] PrevPage          { get; set; } = new[] { Key.Right };
         public Key[] ToggleSpread      { get; set; } = new[] { Key.Space };
-        public Key[] SingleStep        { get; set; } = new[] { Key.NumPad0 };
+        // v0.8.25: NumPad0 をアニメ操作へ譲り、日本語配列の「\ _ ろ」キー（VK_OEM_102）へ
+        public Key[] SingleStep        { get; set; } = new[] { Key.OemBackslash };
         public Key[] ToggleBinding     { get; set; } = new[] { Key.F3 };
         public Key[] Exit              { get; set; } = new[] { Key.Escape };
         // 情報パネル（F1: Basic↔Off / Tab: 3状態サイクル）
-        public Key[] ToggleInfo        { get; set; } = new[] { Key.F1 };
+        public Key[] ToggleInfo        { get; set; } = new[] { Key.None };  // v0.8.25: F1 を OpenIniFile へ譲り未割り当てに
         public Key[] CycleInfo         { get; set; } = new[] { Key.Tab };
         public Key[] ToggleFirstSingle { get; set; } = new[] { Key.F4 };
         public Key[] JumpFirst         { get; set; } = new[] { Key.Home };
@@ -37,7 +38,7 @@ namespace ClipViewer
         public Key[] FileSave          { get; set; } = new[] { Key.Insert };
         public Key[] NavigateDirUp     { get; set; } = new[] { Key.Up };
         public Key[] NavigateDirDown   { get; set; } = new[] { Key.Down };
-        public Key[] OpenIniFile       { get; set; } = new[] { Key.F2 };
+        public Key[] OpenIniFile       { get; set; } = new[] { Key.F1 };    // v0.8.25: F2 → F1
         // キャッシュ＋ファイルリストの再読み込み（v0.8.9, F55）
         public Key[] ReloadCache       { get; set; } = new[] { Key.R };
         // ウィンドウモード切替（Return = Enter キー）
@@ -48,10 +49,16 @@ namespace ClipViewer
         // アーカイブ履歴機能 ON/OFF（デフォルト未割り当て = Key.None。実キーは ini で指定）
         public Key[] ToggleArchiveHistory { get; set; } = new[] { Key.None };
         // アニメーション制御
-        public Key[] ToggleGifMode     { get; set; } = new[] { Key.F5 };
-        public Key[] GifPausePlay      { get; set; } = new[] { Key.F6 };
-        public Key[] GifStepForward    { get; set; } = new[] { Key.F7 };
-        public Key[] GifStepBackward   { get; set; } = new[] { Key.F8 };
+        // v0.8.25: アニメ操作はテンキーにまとめる（旧 F5〜F8）
+        public Key[] ToggleGifMode     { get; set; } = new[] { Key.Decimal };
+        public Key[] GifPausePlay      { get; set; } = new[] { Key.NumPad0 };
+        public Key[] GifStepForward    { get; set; } = new[] { Key.NumPad1 };
+        public Key[] GifStepBackward   { get; set; } = new[] { Key.NumPad2 };
+        // アニメ再生速度の加速／減速（F60, v0.8.22。v0.8.25 で既定をテンキーの + − に）。両方を同時に押すと通常速度へ戻る
+        public Key[] AnimSpeedUp       { get; set; } = new[] { Key.Add };
+        public Key[] AnimSpeedDown     { get; set; } = new[] { Key.Subtract };
+        // アニメ逆再生の切替（F60, v0.8.22。v0.8.25 で既定をテンキーの 3 に）
+        public Key[] ToggleAnimReverse { get; set; } = new[] { Key.NumPad3 };
         // ファイル操作（Ctrl+キー）
         public Key[] CopyToClipboard   { get; set; } = new[] { Key.C };
         public Key[] SaveFileAs        { get; set; } = new[] { Key.S };
@@ -115,10 +122,26 @@ namespace ClipViewer
         public int    PageSkipCount  { get; set; } = 10;
         /// <summary>ページ移動時にズーム倍率を保持する（v0.8.3）。パン位置は常にリセット。</summary>
         public bool   KeepZoomOnNavigate { get; set; } = false;
+        /// <summary>
+        /// シークバーが出現するマウス領域（F51）。クライアント領域の高さに対する割合（%、1-100）で、
+        /// 下端から測る。v0.8.8=固定50px → v0.8.19=固定100px → v0.8.20 で ini 設定化（既定15%）。
+        /// </summary>
+        public double SeekBarZonePercent { get; set; } = 15;
+        /// <summary>アニメ再生速度の1押しあたりの刻み（%、F60）。調整値は ±250 の範囲。</summary>
+        public int    AnimSpeedStep      { get; set; } = 15;
+        /// <summary>加速/減速キーを押し続けたとき、通常速度から最大/最小に達するまでの秒数（F60）。</summary>
+        public double AnimSpeedHoldTime  { get; set; } = 1.5;
+        /// <summary>再生速度・逆再生の状態を終了時に保存して次回も引き継ぐか（F60。既定 False＝起動のたびに通常速度・順再生）。</summary>
+        public bool   AnimSpeedRemember  { get; set; } = false;
         /// <summary>アーカイブ閲覧位置履歴（F52）の有効/無効。ToggleArchiveHistory キーでも切替可能。</summary>
         public bool   ArchiveHistoryEnabled { get; set; } = true;
         /// <summary>アーカイブ閲覧位置履歴の最大登録件数（古いものから自動削除）。</summary>
         public int    ArchiveHistoryCount   { get; set; } = 30;
+        /// <summary>
+        /// アーカイブ内画像を外部エディタへ送った際の、書き出しファイル自動削除までの待ち時間（秒、F57）。
+        /// エディタの起動を確認してからこの秒数だけ待ってゴミ箱へ送る。0=即時 / -1=自動削除しない。
+        /// </summary>
+        public int    ExportCleanupDelay    { get; set; } = 60;
 
         // =========================================================
         // [State]  ← 終了時に保存・起動時に復元する動作状態
@@ -130,7 +153,16 @@ namespace ClipViewer
         // v0.8.5: デフォルトを AutoAdvance に変更（loop名アニメのループ固定と組み合わせ、
         // シームレス連番は自動遷移・ループ物は滞留、が既定動作になる）
         public GifPlayMode      LastGifPlayMode    { get; set; } = GifPlayMode.AutoAdvance;
+        // アニメ再生速度の調整値（-250〜+250）と逆再生（F60）。AnimSpeedRemember=True のときだけ起動時に復元する
+        public double           LastAnimSpeed      { get; set; } = 0;
+        public bool             LastAnimReverse    { get; set; } = false;
         public bool             LastIsFullscreen   { get; set; } = true;
+        /// <summary>
+        /// 前回フルスクリーン表示していたモニタ番号（v0.8.13、-1=未記録）。
+        /// [Settings] TargetScreen に対する [State] 側の値で、DefaultMode↔LastMode と同じ関係。
+        /// 有効な番号ならこちらを優先し、モニタ構成が変わって無効なら TargetScreen に戻る。
+        /// </summary>
+        public int              LastScreen         { get; set; } = -1;
         public double           LastWindowedLeft   { get; set; } = 100;
         public double           LastWindowedTop    { get; set; } = 100;
         public double           LastWindowedWidth  { get; set; } = 1280;

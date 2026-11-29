@@ -4,7 +4,7 @@
 > 既存の仕様ドキュメントに書かれていない開発経緯・地雷・積み残し情報を集約する。
 >
 > **作成日**: 2026/07/05  
-> **対象バージョン**: v0.8.12（現行最新）
+> **対象バージョン**: v0.8.28（現行最新）
 
 ---
 
@@ -14,6 +14,7 @@
 |---|---|---|
 | `ClipViewer_統合要件定義書.md` | 機能要件・キーバインド表・ini仕様・全機能リスト（v0.6.0完全版） | ★★★ 必読 |
 | `ClipViewer_実装仕様書.md` | クラス設計・主要メソッド・XAML構造・実装詳細（v0.6.0完全版） | ★★★ 必読 |
+| `ClipViewer_フィルタ設計リファレンス.md` | **フィルタの現行実装の考え方・「署名」の定義・プロファイル化構想・地雷**（2026/08/20 質疑まとめ） | ★★★ フィルタ作業時は必読 |
 | `ClipViewer向けモアレ軽減フィルタ_機能仕様書_ドラフト.md` | 次期実装予定のモアレフィルタ仕様（未実装） | ★★ 実装時に必読 |
 | `ClipViewer向けモアレ軽減フィルタ：技術設計リサーチ_ja.md` | 同上の技術調査（WPFシェーダー限界・2段パイプライン設計） | ★★ 実装時に必読 |
 | `ClipViewer プロジェクトロードマップ v0.1.md` | 草案（現状と大きく乖離、参考程度） | ★ 読まなくてよい |
@@ -65,7 +66,315 @@
 - **アーカイブ閲覧位置の自動復元（F52）** — `ArchiveHistory.cs` 新設。`ClipViewer_history.txt`（exe横）にアーカイブ終了/切替時の表示位置を記録し、再度開いたとき前回位置から再開+1.5秒通知。登録件数はデフォルト30・ini `ArchiveHistoryCount` で変更可。ON/OFF は ini `ArchiveHistoryEnabled` または `ToggleArchiveHistory` キー（デフォルト None=未割り当て）。仕様は統合要件定義書 §21
 - 起動遅延問題は v0.7.0 末の対策（先読み遅延・フィルタOFF時再デコード排除）以降、再発報告なし
 - **検討中（未実装）**: タスクトレイ常駐+グローバルホットキー（Shift+Ctrl+任意キー）でのメニューポップ。RegisterHotKey P/Invoke + NotifyIcon で実現可能と回答済み。メニュー内容の仕様待ち
-- **GitHubで公開開始（2026/07/11）** — https://github.com/miyopeee/ClipViewer （MIT、公開用スナップショットは `cowork\ClipViewer-github\`）
+- **GitHubで公開開始（2026/07/11）** — https://github.com/miyopeee/ClipViewer （MIT、公開用スナップショットは `ClipViewer\ClipViewer-github\`＝正ソース直下。2026-11-25 に `cowork_projects\` 直下から移動）
+
+### v0.8.28（2026/11/27）
+- **見開きの 90/270°回転で FIT しない**（ユーザー報告、縦読み漫画の縦長画像）— 原因は v0.8.3 の回転FIT補正が最初から単ページ限定だったこと（仕様の取りこぼし）
+- `ComputeRotateFitFactor()` に切り出し、見開きは `w = 2×max(Left.ActualWidth, Right.ActualWidth)`、`h = max(高さ)` で `min(窓幅/h, 窓高/w)`。
+  左右は中央境界に寄せて並ぶ（Left=右寄せ/Right=左寄せ）＋回転原点が中央なので、片側が空・幅違いでも中央からはみ出さない
+- `LeftImage`/`RightImage` にも `SizeChanged="SingleImage_SizeChanged"` を付けた（ページ送り直後は ActualWidth が旧値→確定時に再計算）
+- 「Fit (nn%)」（`BuildZoomText`）と100%吸着（`SnapZoom`）に `RotateFitScale.ScaleX` を掛けた（単ページでも補正抜きだった）。`ApplyImageTransform` の最後で InfoZoom も更新
+- **未対処の既存挙動**: モアレ縮小（`ComputeFitScale` で縮小先を決める、署名に回転なし）は回転補正を考慮しない→回転で拡大されると甘くなる。フィルタ再設計（プロファイル化）時に扱う。ユーザーの ini はフィルタ全OFF
+- 検証: 600×4800 の3枚で、見開き90°/270°・単ページ90°・最終ページ単独・Home へ戻る・見開き↔単ページ切替をPrintWindow撮影 → いずれも画面幅いっぱい、Fit(41%)（未回転 22.5%×1.78）。
+  Alt+矢印は `Keyboard.Modifiers`＝実キー状態を見るので、対象スレッドに AttachThreadInput して `SetKeyboardState` で VK_MENU を立ててから WM_SYSKEYDOWN を PostMessage（scratchpad\rf\run.ps1）
+
+### v0.8.27（2026/11/26）
+- **アーカイブのロック緩和**（ユーザー要望「無理のない範囲で可能な限り緩めたい」）— 仕様の正は統合要件定義書 §6.5
+- ①zip/cbz/epub は `OpenZipShared`（自前 FileStream に FileShare.Read|Delete → `new ZipArchive(fs, Read)`。`ZipFile.OpenRead` は Delete 共有を付けない）、
+  pdf は `PdfImageSource.OpenShared` で同じ共有モード → 開いている間も名前変更・移動・削除が通る。書き込み共有は付けない（展開中の書き換えで壊れたページが残るのを防ぐ）
+- ②背景スイープが最後まで回ったら `ReleaseArchiveFile` で本体を閉じ `_archiveReleased=true`。
+  **`_lazyZip`/`_lazyPdf` は「どのアーカイブか」の同一性判定（stillCurrent・EnsureExtracted のガード）に使うので null にしない**（ZipArchive は破棄済みの殻、PDF は解析結果を保持した `ReleaseFile` 状態）
+- 解放後に未展開ページが要る時: `EnsureExtracted` が `EnsureArchiveUnchanged`（開いた時に控えた `_archiveStampLen`/`_archiveStampTime` と比較）→ 一致なら一瞬開き直して取り出す
+  （zip=新しい ZipArchive を using、pdf=`ExtractTo` 内で `AttachFile`→取り出し→`DetachFile`。PDF の xref/オブジェクトキャッシュは同じファイルなので使い回せる）。
+  不一致・見つからない → IOException（BF06 分類で一時失敗＝壊れ扱いにしない）。`ReadFileHead` は解放後なら先に実体化してから読む（閉じた zip を触らない）
+- ↑/↓の兄弟アーカイブ移動: 自分がフォルダに見当たらない（名前変更・移動・削除）とき、元の名前の挿入位置を基準に前後を決める（従来は無反応）。比較はファイル名同士（LongPath の `\\?\` 前置きの差を避ける）
+- startup.log に「アーカイブ解放（全ページ展開済み）: 名前」を出す（検証・不具合調査用）
+- 検証（scratchpad で 40枚 zip×3・20ページ PDF を生成、実アプリ）: 展開中=書き込みオープン FAIL／名前変更 OK（戻しも OK）、解放後=書き込みオープン OK、
+  解放後に一時ファイル削除→そのページへ移動で再展開 OK（zip/pdf とも）、更新日時を変えたら再展開せず IOException（一時失敗ログ）、
+  名前変更後の↓=f.zip・↑=b.zip へ移動。全PASS。EPUB は zip と同じ `OpenZipShared` 経路のため個別検証は省略
+
+### v0.8.26（2026/11/26）
+- **ファイル名の再生識別子 F61**（ユーザー仕様）— 仕様の正は統合要件定義書 §5.6（古い「loop を含む」記述も書き直した）。
+  `_loop`/`_loopN` に `_once`・`_reve`/`_forw`・`_sN` を追加、末尾に順不同で並べる。同種の重複は後ろを無視、`_sN` の範囲外は端に丸める（ユーザー指定）
+- 実装（`MainWindow.xaml.cs` のみ）: `ParseAnimIdentifiers`（末尾から正規表現 `AnimIdentTail` で剥がす）→ `StartGifAnimation` で
+  `_loop` 系は毎回反映、速度・向き・`_once`(=AutoAdvance) は **`_identPath` が空のときだけ** `EnterAnimIdent` で控え＋上書き。
+  戻すのは `LeaveAnimIdent(新パス)`＝`DisplayCurrent` 冒頭（表示ファイルが変わる全経路がここを通る）と `StartGifAnimation` 冒頭。
+  パスが同じなら何もしない＝フィルタ変更や R 再読み込みでの再生し直しでは掛け直さない。押し続け中なら打ち切る（押し始めの値から再計算されて一時値が戻るため）
+- `SyncStateToSettings` は `_identPath` があれば控えた値を保存（ToggleGifMode が毎回 PersistStateNow するので必須）
+- 挙動の変化: `_loop` ファイルの間に変えた速度・向き・再生モードも、移るときに戻るようになった（従来は残っていた）
+- 情報表示: 「（ファイル指定: 速度・向き）」は2行目。1行に入れると長すぎた。キーで変えた項目は表記を外す（`_identSpeedShown` 等）
+- 検証: 解析31パターンをリフレクションで全PASS。実アプリ（色付き200フレームGIF、10fps基準）で `_s200_reve`=-20fps → Add×4=-26 → 逆再生切替=+26 → 次ファイル=+10（戻った）、
+  識別子ファイルで操作して終了→ini は控えた値（Loop/0/False）、`_once`＋Loop設定で約2.5秒後に次へ（識別子なしの対照は遷移せず）、逆再生設定下の `_forw`=+10→次ファイル=-10。全PASS
+- あわせて README・要件定義書§27.1 に「1周目の速さは展開速度が上限」を明記（2026/11/26、仕様として受け入れ）
+
+### v0.8.25（2026/11/22）
+- **既定キーの変更**（ユーザー指定）: アニメ操作をテンキーへ（NumPad0 再生・一時停止／NumPad1 コマ送り／NumPad2 コマ戻し／NumPad3 逆再生／
+  Add 加速／Subtract スロー／Decimal 再生モード）、OpenIniFile F2→F1、ToggleInfo F1→None、SingleStep NumPad0→OemBackslash（日本語配列「\ _ ろ」= VK_OEM_102）。
+  `AppSettings` の既定値と `ParseKeys` の fallback の両方を変更。新規 ini でも重複が出ないことを確認
+- **地雷: ini のキーに数字や記号をそのまま書くと化ける** — ユーザーが `GifPausePlay=0` / `AnimSpeedUp=+` 等と書いていた。
+  `Enum.TryParse<Key>` は数字だけの文字列を列挙値として受け取る（`0`=None・`1`=Cancel・**`2`=Back(BackSpace)**・`3`=LineFeed）。
+  `+` `-` `.` は解釈できず fallback に戻る。正しくは NumPad0〜9 / D0〜D9、Add / Subtract / Decimal（テンキー）、OemPlus / OemMinus / OemPeriod（主キーボード）。
+  配備先の ini は ClipViewer 終了中に正しいキー名へ書き換えた（ユーザー了承済み）
+- **注意: Num Lock OFF のテンキー** — 0=Insert(FileSave)・1=End(JumpLast)・2=↓(NavigateDirDown)・3=PageDown(PageSkipForward)・.=Delete(**DeleteFile=ごみ箱送り**)として届く。README と要件定義書 §5.4 に明記
+- ✅ 配備先へ v0.8.25 配備済み（2026/11/22）。「ろ」キーで単ページ送りになることをユーザー実機で確認済み
+- **次の予定**: ユーザーが v0.8.25 を試用し、問題がなければ `/release` で v0.8.13〜0.8.25 を統合リリース
+
+### v0.8.24（2026/11/22）
+- **ini 保存の即時反映＋キー重複の警告**（ユーザー要望）— 仕様の正は統合要件定義書 §12.3
+  - `FileSystemWatcher` で ini を監視し、保存から 0.3秒で `TryReloadIniConfig` を呼ぶ（戻り値 bool を追加。読めなければ再試行最大5回）。
+    従来のウィンドウ復帰時の確認は保険として残した。自己書き込みは `HasExternalChange` で無視
+  - 重複チェックは新規 `KeyBindingTable.cs`（操作名・日本語名・修飾キーの組の一覧）。**キー判定（Window_KeyDown）はこの表を使わない**＝従来の if-else のまま。
+    キー操作を足したら両方に1行ずつ（足し忘れても動作は変わらず、重複チェックから漏れるだけ）
+  - 警告は画面中央の `ConflictPanel`。表示中は OpenIniFile キーが最優先で ini を開く。直して保存で消える／ほかのキーで一旦消える
+- **経緯（重要・反省）**: ユーザーの「被りチェックとアラートが必要だと思うんだが…」（相談）に対し、技術検証フェーズも GO! も無しに
+  キー判定の表駆動化・キー名/マウスの点検・ini 冒頭の点検欄・再読み込み時の詳細通知まで作り込んで配備してしまった。
+  ユーザーに「起動時に重複を確認すればいいだけなのでは」と止められ、ユーザープロファイル（`_tools\claude\Claudeへの指示_UserProfile.md`）の
+  **コード出力ゲート**を読み直した上で、検証フェーズ（案A＝最小）→ 即時反映の相談 → 推奨案で GO! を経て作り直した。
+  **相談形式の発言には説明で応じ、複数ファイル・既存構造に影響する変更は検証フェーズを出して GO! を待つこと**
+- 検証: 実アプリで、起動時の警告表示／外から ini を書き換えて重複解消→ウィンドウを切り替えずに警告が消え「読み込みました」／重複を作って保存→2件の警告が再表示／
+  End で警告が消えて末尾へ移動／F1（自己書き込みが発生）で「読み込みました」が出ない、を撮影で確認。
+  F2 で ini を開く動作は、ユーザーの既定エディタが画面に開くため押していない（未実測）
+- **UI 自動検証の知見（重要）**: PostMessage のキーは**ウィンドウが前面にあるときだけ**効く。起動直後は前面でも、数秒の撮影の間に
+  （ユーザーの操作などで）前面を奪われることがある → **キーを送る直前に毎回** `AttachThreadInput`＋`BringWindowToTop`＋`SetForegroundWindow`
+  で前面に戻すと確実（今回4回奪われていた）。最小化→復元は、この環境では復元されず失敗した。押し続け（Keyboard.IsKeyDown）は PostMessage では再現できない
+- ✅ 配備先へ v0.8.24（exe+pdb+config）配備済み（2026/11/22）
+
+### v0.8.23（2026/11/22）
+- **逆再生中はコマ送り/コマ戻しを入れ替え**（ユーザー指定）— `GifStepFrame` の先頭で `_animReverse` なら向きを反転するだけ。「送り」＝再生の向き
+- **ini のアニメ関連表記を一般的な呼び方へ**（ユーザー指定: 再生・一時停止、加速再生・スロー再生、コマ送り・コマ戻し）— コメントと並び順のみ。
+  キー名（GifPausePlay / AnimSpeedUp / AnimSpeedDown / GifStepForward …）は**公開後に変えない約束**なのでそのまま。[Settings] の見出しも「アニメの加速・スロー再生」に
+- 途中経緯: ユーザーが「コマ戻しボタンが無い」と依頼 → 実は F8（GifStepBackward）で既存。ini コメント「コマ送り（前）／コマ戻し（後）」の「前」が
+  「前のコマ」とも読めて紛らわしかったのが一因と思われる → 表記見直しの依頼につながった
+
+### v0.8.22（2026/11/22）
+- **アニメ再生速度の調整・逆再生（F60）** — 仕様の正は統合要件定義書 §27。ユーザーと決めた点: 速度は**加減速対称**（+x→(1+x/100)倍、-x→その逆数、±250固定）／
+  通常に戻すのは**加速＋減速の同時押し**／状態は**ページを跨いで維持、起動をまたぐかは ini `AnimSpeedRemember`（既定 False）**／
+  押し続けは**通常→端まで AnimSpeedHoldTime 秒**（変化率一定）。キー3つ（AnimSpeedUp/Down・ToggleAnimReverse）は既定未割り当て
+  - 実装の芯は `GifRendering_Tick` の書き換え: 期限を過ぎたフレームを**ループでまとめて進める**（高速時に vsync 上限で頭打ちにならない）、
+    逆再生は `idx-1` で先頭を過ぎたらループ完了。ストール後のリベースは「target が200ms以上遅れていたら target=now」に置き換え（1フレームだけ進む）
+  - フレーム遅延→ticks は `AnimDelayTicks()` に集約（倍率で割る）。速度変更時は今のフレームの残り時間を伸縮（`SetAnimSpeed`）
+  - 押し続けは KeyDown(非リピート)〜KeyUp と Stopwatch で計算し、15ms の DispatcherTimer で値を更新。`Keyboard.IsKeyDown` で KeyUp 取りこぼしの保険、
+    `Deactivated` で全解除。**PostMessage の WM_KEYDOWN ではキー状態が立たないので、押し続けは自動検証できない**（1回押しで止まる）
+  - 逆再生で開いた直後に最終フレームが未デコードなら `_gifReverseStartPending` で待ち、揃ったら最終フレームへ（ループ完了と数えない）
+- **既存バグ修正: `LastGifPlayMode=Loop` が保存されても次回 AutoAdvance に戻っていた** — `ParseGifPlayMode` が "AutoAdvance" の一致しか見ず、
+  他は fallback（＝AutoAdvance）を返していた。既定値を Loop→AutoAdvance に変えた際に判定側が追随していなかったと思われる。`Enum.TryParse` に変更。
+  検証中に Loop を指定したはずの GIF が次のファイルへ進んだことで発覚
+- 検証: 色でフレーム番号を符号化した GIF で fps を実測（§27.5、全ケース期待値どおり。+250% で 175fps＝vsync 超えを維持）。
+  **計測の落とし穴**: 検証ウィンドウが覆われる（ユーザーが全画面で別のものを見ている等）と WPF の描画が間引かれて fps が 2〜7 に落ちる。
+  異常値が出たら同条件で再計測し、`Get-Process ClipViewer` で他インスタンスを確認すること
+- ✅ 配備先へ v0.8.22（exe+pdb+config）配備済み（2026/11/22）。キー操作（1回押し・押し続け・同時押し）の体感はユーザー確認待ち
+
+### v0.8.21（2026/11/22）
+- **画像PDF（.pdf）対応（F59）** — EPUB（F58）と同じく「1ページ＝1画像の単純構造」限定。画像以外の要素は関知しない（ユーザー方針）。
+  仕様の正は統合要件定義書 §26。新規 `PdfImageSource.cs`（外部ライブラリなし・自前の最小限 PDF 解析）
+  - 開く時点ではページツリー→各ページのコンテンツの `Do`→画像 XObject を特定するだけで、画像データには触れない（1.4GB/400ページで 0.12秒）
+  - 実体化は ZIP と同じ遅延展開: `_lazyPdf`/`_pdfPageByPath` を `_zipLock` 下に置き、`EnsureExtracted` の先頭に PDF 分岐、
+    `StartLazyExtractionSweep` は `Func<bool> stillCurrent` を受ける形に一般化。`CleanupTempDir` で Dispose
+  - DCT はバイト列そのまま `.jpg`（無劣化）、それ以外は PNG 化。CCITT は TIFF に包んで WIC に任せる
+  - **地雷1: 共通リソース** — 全ページの画像を親 /Pages の Resources に並べる PDF がある。リソース辞書から選ぶと別ページの画像を拾う。
+    コンテンツを読めて Do が無ければ「画像なし」として飛ばす（初版はここでリソースから推測してしまい、文字だけのページに無関係な画像が出た）
+  - **地雷2: WIC の CCITT は白黒逆** — TIFF に Photometric=WhiteIsZero を書いても WIC は生ビット（黒=1）を BlackWhite（1=白）として返す。
+    実測で全画素反転を確認し、反転を打ち消している。Windows 側の挙動が変わったらここを疑う
+  - 未対応: 暗号化PDF（開かない）、JPEG 2000 / JBIG2（そのページだけ NotSupported＝壊れ扱い）、/Rotate、SMask、DeviceN
+- **綴じ方向の「非永続」が実は効いていなかった（v0.8.17 の EPUB から）** — 本の指定で変えた `_bindingDirection` を
+  `SyncStateToSettings` がそのまま `LastBinding` に保存していた（終了時・トグル時の PersistStateNow で）。
+  `_bindingBeforeBook`（上書き前の利用者の向き）を新設し、保存はそちら、本を離れたら `RestoreBindingFromBook()` で戻す、F3 の手動切替で解除。
+  PDF の実アプリ検証中に ini の `LastBinding` が書き換わっているのを見て発覚
+- 検証: 自作 PDF 7種×全ページを MTA スレッドからリフレクションで取り出し、Python で参照画像と照合（JPEG バイト一致・PNG 画素完全一致・全 PASS）。
+  実アプリ（ウィンドウモード）で表示・「右綴じで開きました（PDFの指定）」通知・背景スイープで全ページ実体化・終了時の一時フォルダ削除・
+  終了後も `LastBinding=Left` のまま、を確認。検証素材は scratchpad（`pdftest\gen.py` が PDF と参照画像を生成）
+- ✅ 配備先へ v0.8.21（exe+pdb+config）配備済み（2026/11/22）。ユーザー実機で正常動作確認済み（2026/11/22）
+
+### v0.8.20（2026/11/22）
+- **シークバー出現ゾーンを ini 設定化（割合指定）** — v0.8.19 の100pxでも「まだ足りないくらい」、感じ方に個人差があるので
+  ユーザー設定にしたいとの要望。`[Settings] SeekBarZonePercent`（クライアント領域高さに対する%、既定**15**、1〜100・小数可）。
+  定数 `SeekBarZoneHeight` は撤去し、`Window_MouseMove` が毎回 `RootGrid.ActualHeight * _settings.SeekBarZonePercent / 100` を計算する。
+  `_settings` を毎回読むので F54 の自動再読み込みにそのまま追従する。範囲外はクランプ、解釈不能（`abc`・`NaN`）は既定15
+  （**`Clamp(double)` は NaN を素通しする**ので `double.IsNaN` で個別に弾いている）
+- **ini のブロック化** — 項目が増えて見通しが悪くなったので、`BuildLines()` の出力を機能ごとのブロックに整理
+  （セクションは `; ####` 罫線で挟む、ブロックは `; ---------- 見出し ----------`）。**項目名・値・パース仕様は不変**
+  （パーサはキー名で判定し、セクションを見るのは `[MouseBindings]` だけ）。構成表は統合要件定義書 §12.2。
+  古い §12.2 の全文例（v0.7.0 時点で陳腐化していた）は構成表に置き換え、全文の正は `BuildLines()` とした。
+  ついでに `[Filters]` の「F9/F11 トグル」という古い記述をキー名表記に直した
+- 検証: 配備先の実 ini のコピーで新ビルドを起動→終了し、書き換え前後の key=value 全65件が一致・新規は `SeekBarZonePercent=15` の1件のみを確認。
+  `200→100` / `0.5→1` / `abc→15` / `NaN→15` / `22.5→22.5` のクランプも実アプリの書き戻しで確認。ホバー実挙動はユーザー確認待ち
+- ✅ 配備先へ v0.8.20（exe+pdb+config の3点）配備済み（2026/11/22）。配備先の ini は次回起動時に新書式へ整え直される
+
+### v0.8.19（2026/11/22）
+- **シークバーの出現ゾーンを倍に（50px → 100px）** — ユーザー要望。判定は `Window_MouseMove` の1か所で、
+  直書きの `50` を定数 `SeekBarZoneHeight`（DIP、クライアント領域＝`RootGrid` の下端から）に置き換えた。統合要件定義書 §20 も更新
+  （→ v0.8.20 で ini 設定 `SeekBarZonePercent` に置き換え、定数は撤去）
+- 版数は **`AppInfo.cs` の `Version` を 0.8.19 にしただけ**で exe の FileVersion/ProductVersion・タイトル・ini ヘッダに反映（v0.8.18 で入れた単一定数化の初運用）。
+  README の版数の囲みと CHANGELOG 先頭も更新し、`tools\make-release.ps1` の照合が通ることを確認
+- 検証: この環境は合成マウス入力が撃てないため、ビルド済みアセンブリの `SeekBarZoneHeight` をリフレクションで読み **100（literal）** を確認。
+  ホバーでの実挙動はユーザーの実機確認待ち
+- ✅ 配備先へ v0.8.19（exe+pdb+config の3点）配備済み（2026/11/22）
+
+### v0.8.18（2026/11/19）
+- **🚨 先頭単独表示（F15）が本全体のレイアウトを拘束していたのを是正** — ユーザー指摘:
+  「この機能がページレイアウトに働きかけるのは**先頭ページ表示時のみ**にしてほしい。2・3ページ目の表示は
+  成り行きでその並びで見開き表示されるだけであって、そのあと単ページ送りしても干渉しない形に」
+  - **旧実装の何が悪かったか**: `NormalizeAnchor` の丸め先が **`_firstSingle` で決まる固定の偶奇**だった
+    （OFF=偶数アンカー / ON=0または奇数アンカー）。このため
+    ①先頭単独ONにすると本全体の組が1ページずれ続ける ②単ページ送り（F10）や横長ページで生まれた並びが、
+    シーク／スキップ／モード切替のたびに**固定の偶奇へ引き戻されて破壊される**
+    ③`ToggleFirstSingle` が往復時のドリフト補正（`preferForward`）という小細工を必要としていた
+  - **新実装**: 丸めの基準を **`_spreadPhase`（直近に2枚並べて表示したアンカーの偶奇）** に変更。
+    「今見えている並び」がそのまま基準になるので、成り行きで決まった組をジャンプが壊さない。
+    `_firstSingle` は `NormalizeAnchor` から**完全に外した**（参照しない）
+  - `_spreadPhase` の更新点は2箇所だけ: `DisplayCurrent` の見開き分岐と `DisplaySpreadSingleStep`。
+    **単独表示では更新しない**（横長や最終ページを通過しても位相が乱れない）
+  - 本を開く時の初期値は `ResetSpreadPhase()`＝`_firstSingle ? 1 : 0`（＝先頭から普通に送った場合の並び）。
+    呼び出しは `LoadFileList` / アーカイブロード / 兄弟ディレクトリ移動の3箇所
+  - `ToggleFirstSingle` は**現在のアンカーに一切触らなくなった**（`preferForward` 撤去）。
+    先頭以外では見た目が変わらないので ON/OFF を通知で出すようにした
+  - 🚨 **`SingleStep`（F10）に `ClearNavHistory()` を追加**。ずらす前の並びで積んだ履歴を残すと
+    「戻る」で旧い組へ飛んでページを取りこぼす
+  - 実測検証: ページ12枚の合成ブックで10ケースを PostMessage＋PrintWindow で撮影し全PASS。
+    要点は **①skip+4 の着地が 09-10（旧: 08-09）②単→見開き復帰が 07-08（旧: 06-07）
+    ③本の途中で F4 を切り替えても組が動かない ④表紙では従来どおり単独⇔見開きが切り替わる**
+- **Ctrl+S（F39）の保存ダイアログの初期ディレクトリを「参照元のフォルダ」に変更** — ユーザー要望
+  - 通常フォルダの画像 → その画像のフォルダ／**アーカイブ内画像 → アーカイブ本体のフォルダ**
+  - アーカイブ内画像は `_clipFiles[idx]` が `%TEMP%` 展開先なので、`_currentArchivePath` からフォルダを求める
+    （v0.8.14 のフルパス表示・F57 のエクスポート先と同じ「%TEMP%は見せない」方針）
+  - 取得不能時のみ 前回の保存先（`SaveDirectory`）→ マイピクチャ の順でフォールバック（従来挙動を温存）
+  - `_currentArchivePath` は通常ファイルを開いた時に null へ戻る（`OpenPath` 冒頭）ので判定に使える
+- ✅ `AssemblyVersion`/`AssemblyFileVersion`=0.8.18.0、`MainWindow.xaml` Title・ini ヘッダも v0.8.18 に更新済み
+- ✅ 配備先へ v0.8.18（exe+pdb+config の3点）配備済み（2026/11/19）。ユーザーが実機で両方の動作確認済み
+- **汎用ツール開発規則（`cowork_projects\_tools\claude\汎用ツール開発規則.md` v1.01）への準拠**（2026/11/19、ユーザー指示で A→B→C の順に実施）
+  - **A-1 名義**: `AssemblyCompany` を `Miyopeee`→**`miyopeee`**、`AssemblyCopyright` を名義なし＋`©` → **`Copyright (c) 2026 miyopeee`**
+  - **A-2 🚨 版数は `AppInfo.cs` の `Version` だけ**（新設）。`AssemblyInfo` の属性は `ClipViewer.AppInfo.*` の定数式で、
+    ウィンドウタイトルはコンストラクタで `Title = $"{AppInfo.Name} v{AppInfo.Version}"`（XAML は `Title="ClipViewer"` のみ）、
+    ini ヘッダは `$"; {AppInfo.Name} v{AppInfo.Version} 設定ファイル"`。**今後、版数を上げるときに触るのは `AppInfo.cs` の1行だけ**。
+    `AssemblyInformationalVersion` も追加（エクスプローラーの「製品バージョン」が `0.8.18` になる）
+  - **A-3 libwebp の DLL をビルドで出力へコピー**: 従来は `bin\Release` に手置きされた DLL が残っているだけで、
+    csproj にコピー設定が無かった（＝ソースからビルドした第三者の出力には入らない）。正ソースに `libs\` を作り（リポジトリの `libs\` とハッシュ一致を確認）、
+    csproj に `<None Include="libs\*.dll"><Link>…</Link><CopyToOutputDirectory>PreserveNewest` を追加
+  - **A-4 🚨 `THIRD-PARTY-NOTICES.md` に libwebp の COPYING 全文を掲載**。BSD 3-Clause はバイナリ再配布時に著作権表示・条件・免責文を
+    同梱文書へ載せることを求めるが、従来は要約とリンクだけだった。原文は GitHub の libwebp `COPYING` から取得して逐語転記。英日併記化
+  - **A-5 LICENSE を CRLF に**（規則 §4.3）。zip 内は `LICENSE.txt`→**`LICENSE`**、`README.txt`→**`README_ClipViewer.md`**（README.md を改名）
+  - **A-6 `tools\make-release.ps1`（BOM付き）新設** — 配布 zip を作るスクリプト。手順: AppInfo の版数読取 → README の版数の囲み（英日2行）と
+    CHANGELOG の先頭見出しを照合 → 配布用ビルド → exe の消毒チェック → exe のメタデータと SQLite DLL の版数検査 → zip 作成。どれか失敗で止まる
+    - 🚨 **出力・中間ファイルを `obj\release-build\` に分ける**（`/p:OutputPath` と `/p:IntermediateOutputPath` を**相対パス**で渡す）。
+      旧手順は `bin\Release` で pdb なしの Rebuild をした後に通常ビルドで戻していたが、**通常の `/t:Build` はプロパティ変更を検知しないので
+      CoreCompile が走らず、pdb なしの exe が残る恐れがあった**。分離したので開発用ビルドは一切汚れない（実行前後で exe の時刻と pdb の存在が不変を確認）
+    - 相対パスにしたのは、絶対パスに空白があると `/p:X="C:\a b\"` の末尾 `\` が `"` をエスケープする MSBuild の罠を避けるため
+    - 🚨 **消毒の検査語に公開名義は含めない**: 当環境はアカウント名（`USERNAME`）が公開名義 `miyopeee` と同じで、exe の著作権表示に当たって誤検出した（実測）。
+      検査語は `.pdb`・プロジェクトの絶対パス・`USERPROFILE`・プロファイルのフォルダ名・アカウント名（4文字以上、かつ AppInfo の Author と異なるもの）。
+      個人の文字列はスクリプトに直書きしない（公開リポジトリに入るため）
+    - zip のエントリ区切りは `/` に統一（旧 zip は `x64\SQLite.Interop.dll` とバックスラッシュだった）。既存 zip があり `-Force` 無しならビルド前に止まる
+    - 検証: 正常系（本番の README/CHANGELOG で通過、11ファイル）／異常系4種（既存zip・README版数不一致・CHANGELOG先頭不一致で停止、pdb 付き exe には
+      `.pdb` とプロジェクトパスが含まれ検出できること）／zip の中身から起動してタイトル `ClipViewer v0.8.18`・ini ヘッダ v0.8.18 を確認
+  - **A-7 `/release` スキルを書き換え**: 版数・ビルド・消毒・zip はスクリプト任せ。**README/CHANGELOG/LICENSE/THIRD-PARTY-NOTICES の正本は正ソース側**
+    （従来はリポジトリにしか無かった）とし、同期対象に `libs\`・`Resources\`・`tools\` も追加。旧手順7（開発用ビルド復元）は不要になった
+  - A-8 リポジトリ `.gitignore` に `release/` を追加。日本語入り・BOM なしの `.ps1` 3本（`DL数確認.ps1`・`get_sqlite.ps1`・`get_sqlite2.ps1`）に BOM を前置（バイト操作）
+  - **B `CHANGELOG.md` 新設**（v0.8.0〜v0.8.18、新しい版が上、`Added / 追加`・`Changed / 変更`・`Fixed / 修正`、英日）。利用者から見える変更だけを書き、
+    内部実装は引き継ぎノートに任せる。規則 §8 に従い、実測していない不具合は「可能性がありました」と書いた。日付は各版の完成日
+  - **C `README.md` を規則 §4.2 の章立てで全面改稿・英日併記化**。旧 README の語り口（コンセプト節）は残した。開発者向け仕様解説（構成・ソースの地図・保存形式・
+    外部との接点・公開後に変えてはいけないもの・設計判断・落とし穴）、ソースからのビルド、クレジット、同梱物の表を追加。
+    docs/ と CHANGELOG へのリンクは **zip 内でも切れないよう GitHub の絶対 URL**、LICENSE と THIRD-PARTY-NOTICES は zip にも入るので相対リンク
+  - **未実施**: 公開リポジトリへの同期・コミット・zip 作成は次の `/release` で行う（今回はファイルを整えただけ）。配備済み exe はメタデータ以外の挙動が同じなので再配備していない
+
+### v0.8.17（2026/11/05）
+- **画像漫画EPUB（.epub）対応（F58）** — 1ページ＝1画像の単純構造の漫画EPUBを ZIP/CBZ と同じ感覚で開けるようにした。
+  複雑な段組みのEPUBは対象外（既存EPUBリーダーを使う、というユーザー方針）
+  - **EPUBは実体がZIP**なので、v0.8.4 の遅延展開機構（`entryMap`/`_lazyZip`/`EnsureExtracted`/背景スイープ/F52履歴/フルパス表示）を
+    **丸ごと再利用**している。変えたのは「どのエントリを・どの順で並べるか」だけ
+  - 新規 `EpubReader.cs`: `META-INF/container.xml` → OPF → **spine（読み順の正）**を辿り、各 spine 項目（XHTML/SVGページ）が
+    参照する画像を集める。**固定レイアウト漫画で多用される SVG ラッパー `<image xlink:href>` に対応**。
+    XHTMLは `<!DOCTYPE>`/実体参照で `XDocument.Parse` が落ちやすいため、**構造解析＋正規表現フォールバックの二段**で画像参照を抽出する
+  - spine から拾えなければ manifest 記載順の画像 → それも空なら **従来の「全画像を自然順ソート」にフォールバック**（null返却で呼び出し側が吸収）
+  - **綴じ方向の自動反映**: OPF の `page-progression-direction`（rtl/ltr）を綴じ方向へ反映。**非永続**（ini `LastBinding` は書き換えない）で
+    **実際に向きが変わった時だけ通知**。既定が右綴じ（漫画式）なので和製漫画EPUB（rtl）は無通知のまま正しく開く。洋書コミック（ltr）は左綴じへ自動
+  - 統合は3点のみ: `_archiveExts` に `.epub`／遅延展開 `lazy` 判定に `.epub`／遅延分岐で epub は OPF順リストで `entryMap`/`files` を組む（Sortしない）。
+    csproj に `System.Xml.Linq` 参照と `EpubReader.cs` 追加。**画像デコード経路・見開き・情報表示・履歴は一切変更なし**
+  - 🚨 **EpubReader は画像を一切デコードしない**（XML/XHTMLのテキストしか読まない）。エントリ名をZIP実体へ解決するだけ。
+    実体化・デコードは従来どおり `EnsureExtracted`＋表示経路が担う。ここに画像処理を足さないこと
+  - 実測検証: ①リフレクションで `GetOrderedImageEntries` を直接叩き、XHTML+DOCTYPE（正規表現経路・rtl）と SVG `xlink:href`（XDocument経路・ltr）の
+    両方で **並び順＝OPF順（＝自然順ソートとは異なる並び）・綴じ方向とも PASS** ②実画像入りEPUB（rtl・ファイル名の自然順と読み順を逆に細工）を
+    実アプリで開き、**1ページ目に読み順先頭（自然順なら2ページ目になるはずの画像）が出ること**を見開き右綴じ表示でキャプチャ確認
+- **F57 の書き出しファイル名を接頭辞から接尾辞へ変更** — `_export_001.png` → **`001_export.png`**（2026/09/17、S2CSPセッションから実施済み。v0.8.17 に同梱）
+  - **理由**: 接頭辞 `_` はソートで**フォルダ先頭に居座る**うえ、書き出しは毎回必ず発生し、
+    「エディタ検出 最大30秒 ＋ `ExportCleanupDelay` 既定60秒」で最大90秒ほど一等地に残るため、実運用で邪魔だった
+  - **識別子自体は残した**。ClipViewer の自動削除の追跡は `_pendingExports`（**メモリ上のみ・起動時スイープ無し**）なので、
+    強制終了やクラッシュで残った書き出しファイルは**目視で見分けられる必要がある**。
+    完全に外すと素の `001.png` になってユーザー自身の画像と区別がつかなくなる
+  - 変更箇所: `ExportForEditing()` の命名／同 doc コメント／`IniFileManager` の ini 書き出しコメント／統合要件定義書 F57・§9.1
+  - 命名規則は `Path.GetFileNameWithoutExtension() + "_export" + Path.GetExtension()`。
+    多重ドット（`page.01.png` → `page.01_export.png`）・拡張子なし・空白/括弧入りでも正しく動くことを確認済み
+  - **同名衝突時はエラー中止のまま**（仕様変更なし）。ユーザー判断: 「同名があるならエラー中止で問題ない」
+  - ✅ バージョンは v0.8.17 として起こした（2026/11/05・EPUB対応と同梱）。`AssemblyVersion`/`AssemblyFileVersion`=0.8.17.0、
+    `MainWindow.xaml` Title・ini ヘッダも v0.8.17 に更新済み
+  - ✅ 配備先（利用者の常用フォルダ）へ v0.8.17（exe+pdb+config の3点）配備済み（2026/11/05）
+  - 補足: 経緯上この変更は **S2CSP セッションから実施**した（ClipViewer セッションは 2026/09/03 で停止中だったため）。
+    同時に S2CSP 側も識別子 `_s2csp` を廃止して衝突時の別名を `pic_2.png` 形式にしている（あちらは
+    `pending.tsv` の永続記録＋次回起動スイープがあるため、識別子が無くても孤児を自動回収できる＝事情が異なる）
+
+### v0.8.16（2026/09/03）
+- **🚨 BF06: 一度失敗したページが永久に真っ黒になる** — 「キャッシュ読み込みが重いときに操作を重ねると表示が黒く化ける」というユーザー報告の真因
+  - 原因: `LoadImageCore` の catch が**あらゆる例外で `_brokenFiles.Add(index)`（恒久ブラックリスト）**していた。
+    `LoadImage` は先頭で `_brokenFiles` を弾いて null を返し、`DisplaySpread` 等は `Source = null` ＝**真っ黒**。
+    解除は `R` / フォルダ・アーカイブ切替の全クリアのみ
+  - なぜ「操作が重なると」起きるか: 遷移中は**一過性失敗**が起きる。①アーカイブ切替・`R`・D&D で `_lazyZip` が差し替わると
+    `EnsureExtracted` が `ReferenceEquals` ガードで**展開せず戻り**、続く `DecodeAndFilter` が存在しないファイルを開いて例外
+    ②`CleanupTempDir()` が展開済みファイルごと削除 ③重い時のメモリ逼迫（Lanczos は大きな配列を確保）
+  - **番号キーの汚染**: 先読みはキャッシュ書き戻し時に `ReferenceEquals(_clipFiles, files)` を確認しているのに、
+    **`_brokenFiles.Add` には同じ防御が無かった**。古いリストで失敗したタスクが、切替後の同じ番号＝**無関係なページ**を黒くする
+  - 対策: ①`IsPermanentDecodeFailure()` で分類し、`FileFormatException`/`NotSupportedException`（＝ファイル自体が画像として
+    成立していない）と .clip/.psd のプレビュー無しだけを壊れ扱い。IO・欠如・OOM・遷移由来は**マークせず null を返す**（次の表示・先読みで再試行）
+    ②`MarkBroken()` にリスト同一性ガードを追加 ③`LoadImageForDisplay()` = 表示対象は壊れ扱いを解除して**1回だけ再試行**
+    ④それでも駄目なら黙って黒くせず「画像を読み込めませんでした（R で再読み込み）」を通知 ⑤失敗を `startup.log` に例外型付きで記録
+  - 一過性失敗のログは**1ページにつき1回**に抑制（`_loggedTransientFail`）。読めないファイルが1つあると先読みが毎回叩き、
+    実測で1秒未満に10行出てログが溢れた
+  - **実測A/B（p2.png を `FileShare.None` でロックして一過性失敗を再現、見開き表示）**:
+    旧 v0.8.15 = ロック解除後に再訪しても左ページ **BLACK のまま**（症状を再現）/ 新 v0.8.16 = **RGB(255,180,0) に復帰**
+  - **調査メモ**: 単ページモードでは `FindNextValid` が `_brokenFiles` を読み飛ばすため、症状は「黒」ではなく
+    **「ページが静かに飛ばされる」**として出る。黒くなるのは見開き（`DisplaySpread`/`DisplaySpreadSingleStep` が直接 `LoadImage`）と
+    現在ページの再描画経路。報告の再現を狙うなら見開きで試すこと
+  - なお `FileFormatException` は `FormatException` 継承であって `IOException` 継承ではない（調査時の当方の誤り）。
+    型を個別に判定しているので順序依存は無い
+
+### v0.8.15（2026/08/21）
+- **アーカイブ内画像の編集用書き出し（F57）** — Ctrl+E でアーカイブ内画像を送ると、エディタでの保存先が
+  `%TEMP%\ClipViewer\...`（＝ClipViewer が消すフォルダ）になり**編集結果が黙って失われていた**。
+  アーカイブと同じフォルダへ `_export_<元のファイル名>` を書き出してから渡すようにした。仕様は統合要件定義書 §9.1
+  - **「アーカイブ内のパスに偽装」は不可能**。`D:\本棚\book.zip\sample\001.png` はエクスプローラのシェル名前空間でしか
+    解釈されない擬似パスで、Win32 の CreateFile は受け付けない（＝エディタが開けない）。実体を書き出す以外に道はない
+  - 同名衝突は**エラーで中止**（上書きも流用もしない）。ユーザー判断: 「同名がある＝以前と同じ操作をしている特殊ケース」
+  - 自動削除は「**エディタの起動を確認**（実行ファイル名でプロセス検索・1秒間隔/最大30秒）→ `ExportCleanupDelay` 秒待つ →
+    ゴミ箱へ」。CSP のように「起動済なら既存インスタンスへ渡して自分は終了する」型があるため、
+    **`Process.Start` の戻り値ではなくプロセス名で見る**のが要点
+  - **安全弁**: 書き出し後にサイズか更新時刻が変わっていたら削除しない（＝エディタから上書き保存された成果物を守る）
+  - 確認できなかった場合は削除対象から外す。終了時は未処理分を同じ規則で処理
+- **🚨 ゴミ箱送りに VB の `FileSystem.DeleteFile` を使わない** — `UIOption.OnlyErrorDialogs` でも失敗時にダイアログが出る。
+  背景スレッドの自動削除でモーダルが出るとアプリが止まるため、`SHFileOperation` に
+  `FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI` を渡して**完全に無音**で送る（`RecycleFile()`）
+- `ExportCleanupDelay`（[Settings]、既定60秒 / 0=即時 / -1=自動削除しない）を新設。**負値を許すため `ParseIntSigned()` を追加**
+  （既存の `ParseInt` は `r >= 0` で弾くので -1 が既定値に化ける）
+- 実測検証: ①書き出し→エディタが `_export_001.png` を受領→delay後に消滅し**ゴミ箱に存在することを確認** ②同名衝突時はエラーで
+  中止・サイズと更新時刻が不変・エディタも再起動されない ③書き出し後に中身を変えたファイルは削除されず生存 ④`-1` で終了後も生存
+- **検証の失敗（再発）**: 検証用 .ps1 に日本語コメントを1行書いたところ、PS5.1 の ANSI 誤読で**以降の `Start-Process` が実行されず**、
+  「アプリが起動しない」という偽の症状に化けた。[[powershell-encoding-hazard]] の通り**検証スクリプトは ASCII のみ**で書くこと
+
+### v0.8.14（2026/08/20）
+- **アーカイブ内画像のフルパス表示を改善** — Detailed 情報表示のフルパスが、アーカイブ閲覧中は
+  `%TEMP%\ClipViewer\<zip名>_<GUID8>\...` という**一時展開先**を出していて情報価値が無かった。
+  参照元アーカイブのパス＋アーカイブ内相対パスの2行表示に変更（`UpdateDetailedInfo`）。
+  相対パスは履歴機能（F52）と同じ `GetTempRelativePath()` を再利用している
+- 表示例: `D:\本棚\MyComic vol.1.zip` / `└ sample\001.png`
+- EXIF 読み取りは実ファイル（＝一時展開先）が必要なので、そちらのパスはそのまま使う。**表示だけの差し替え**
+- 実測検証: サブフォルダ入りzipを開き、Detailed表示のパスが一時展開先から `<zipのフルパス>` + `└ sample\001.png` に変わることをキャプチャで確認
+
+### v0.8.13（2026/08/18）
+- **🚨 BF05: ウィンドウ位置・サイズの記憶が効いていなかった（サブモニタで顕在化）** — 「終了時ウィンドウ位置記憶がメインモニタ側でしか機能しない」というユーザー報告の真因。
+  - 原因: XAML の `WindowState="Maximized"` で表示された後、**`Window_Loaded` が走る前に `LocationChanged`/`SizeChanged` が既定位置で発火**し、ctor で ini から読み込んだ `_windowedLeft/Top/Width/Height` を上書きしていた。さらに `Window_Loaded` / `ToggleWindowMode` 内でも `WindowState = Normal` を代入した瞬間に同イベントが発火し、**直後に読む `_windowed*` が既に潰れている**という二重の踏み方をしていた
+  - 対策: ①`_windowPosRestored` フラグを新設し、起動時の復元が終わるまで両ハンドラは `_windowed*` を更新しない ②復元は `_settings.Last*` から**ローカル変数へ控えてから**代入する（`ToggleWindowMode` のフルスクリーン→ウィンドウも同様）
+  - **教訓**: WPF でウィンドウ位置を復元するときは「`WindowState` の変更が位置イベントを誘発する」ことを前提に、**復元元の値を先に退避**すること。既定位置がたまたまプライマリ上なので「メインモニタでは動いているように見える」のが発見を遅らせた
+- **表示モニタの記憶（§10.3）** — `[State] LastScreen` を新設。終了時に `Screen.FromHandle` で実際に乗っていたモニタ番号を記録し、次回起動時はそこで復元する（無効なら `[Settings] TargetScreen` にフォールバック）。Enter でのフルスクリーン化も**現在乗っているモニタ**で行うよう変更（従来は常に TargetScreen へ飛んでいた）。`EnsureWindowedPositionVisible()` でモニタ構成変更時の画面外取り残しも救済
+- **ドラッグ&ドロップで開く（F56、§24）** — 表示中ウィンドウへ画像/アーカイブをドロップすると開き直す。受理判定と対象選択は静的な `PickDropTarget()` に集約（FileDrop 以外や null でも例外を出さない）。`OpenPath()` はアーカイブ→通常ファイルの遷移時に閲覧位置記録＋一時フォルダ削除を行い、`_clipFiles` を新インスタンスに差し替えて背景デコードの書き戻しを無効化する（F55 と同じ手口）
+- **シークバー読了部の不透明度を 85%→70% に**（α D9→B2）
+- 実測検証: ①LastScreen=1 で副モニタにフルスクリーン復元・終了後も ini に 1 が残る ②LastScreen=9(無効)→TargetScreen=0 にフォールバック ③ウィンドウモードで (-1100,-400) 700x900 が副モニタへ正確に復元（修正前は (234,234) のプライマリに化けていた）④D&D の選別ロジックを11パターン（画像/書庫/非対応/混在/自然順/テキストデータ/null）で確認 ⑤配布 exe のBAMLに新色 `B2FFE600` が入り旧色 `D9FFE600` が消えたことを確認
+- **検証メモ**: シークバーのホバー表示は他アプリが最前面を取っていると再現できないことがある（`WindowFromPoint` が別ハンドルを返す）。色の確認は exe 内の BAML 文字列を直接見る方が確実
 
 ### v0.8.12（2026/07/28）
 - **ドラッグ移動（パン）の範囲制限** — 従来は無制限で、画像を画面の遥か彼方まで飛ばせてしまった。`ClampPan()` を新設し、`Window_MouseMove`（ドラッグ中）・`ApplyZoom`・`Window_SizeChanged` で適用
@@ -163,6 +472,9 @@
 
 #### 構想: フィルタプロファイル化【2026/07/27 提案・ユーザー検討中（保留）】
 
+> **2026/08/20: この節の内容＋現行実装の解説＋「署名」の定義を `ClipViewer_フィルタ設計リファレンス.md` に統合した。
+> フィルタ関連の作業をするなら、まずそちらを読むこと。以下は要約として残す。**
+
 ユーザー構想: 「レベル補正やモノクロ化などのフィルタを追加し、任意設定のフィルタを複数指定（単指定も可）して重ねたプロファイルを作成。フィルタ機能のON/OFFとプロファイルのトグル選択キーで操作する」。
 Phase3（Area/Gaussian）はこの改修に相乗りさせる想定。**ユーザーが「もう少し考える必要がある」と保留中のため着手しないこと**（2026/07/27時点）。以下はAI側の設計案（叩き台）。
 
@@ -212,6 +524,77 @@ FallbackToShellOpen=1        ; 未検出時に既存「指定アプリで開く�
   - `HotKey` のデフォルト値は既存キーマップ（§5空きキー一覧参照）と衝突しないよう実装時に確定
   - S2CSP.exe 探索順序（ini指定 → PATH → 既定インストール場所）は実装時に確定
   - アーカイブ内展開ファイル（`%TEMP%\ClipViewer\` 配下）を送信対象とする場合、S2CSP 側での TEMP 掃除タイミングとの相互作用に注意
+
+### 2-5. 編集用書き出しファイルの自動削除【仕様確定・未実装／2026-08-20 確定】
+
+**背景**: `ExtractForEditing()`（v0.8.15）は、アーカイブ内画像を外部エディタへ送る際に
+「アーカイブと同じフォルダ」へ実体を書き出す（%TEMP%\ClipViewer 配下だと編集結果が失われるため）。
+この書き出しファイルは**自動削除されないので使い続けると溜まる**。
+S2CSP で同種の問題を解決済み（`DeleteConverted=AfterLoad`）なので、その安全規則を持ち込む。
+
+**S2CSP と同じ実装にはしない**（ファイルの性質が違う）:
+
+| | S2CSP | ClipViewer |
+|---|---|---|
+| ファイルの性質 | 純粋な派生物。編集される前提がない | 編集用の実体。編集される前提がある |
+| プロセス寿命 | 一瞬で終了 → 待つか次回起動に委ねるしかない | 起動中ずっと生きている → 自然な区切りで掃除できる |
+| 送り先 | CSP 固定・挙動を実測済み | 任意（公開版）→ 挙動を仮定できない |
+| 結論 | ロック監視＋次回起動スイープ | **猶予＋未編集チェックのスイープのみ（ロック監視は不要）** |
+
+**スコープ**: アーカイブ内画像のみ（`_currentArchivePath != null`）。
+通常ファイルは `ExtractForEditing` を通らず実パスをそのまま渡すため、掃除対象が発生しない。
+
+**削除してよい条件（3つすべて満たす時のみ）**:
+1. **ClipViewer が実際に作成したファイル**（`File.Copy` が成功したもの）。
+   既存ファイルを再利用した経路（「2回目以降はこちらに来る」）は対象外 ＝ ユーザーの既存ファイルを守る。
+2. **書き出し時のサイズ・更新時刻と一致**（＝編集・保存されていない）。編集済みは絶対に消さない。
+3. **書き出しから猶予時間が経過している**（既定 **180秒＝3分**）。
+   ロック監視をしない代わりの安全弁。これを超える遅延は送り先アプリのハングアップ等の特異状況であり、
+   長ければ良いというものではない（2026-08-20 ユーザー判断）。
+
+**掃除するタイミング**（いずれも既存の掃除ポイントに相乗りできる）:
+
+| 契機 | 目的 |
+|---|---|
+| 起動時 | 前回のクラッシュ・強制終了の取りこぼしを回収 |
+| アーカイブを閉じる／切り替える時 | 通常運用での回収（`CleanupTempDir()` 呼び出し箇所） |
+| 終了時 | 通常運用での回収（`CleanupTempDir()` 呼び出し箇所） |
+
+**記録（マニフェスト）**: exe と同じフォルダ（`ArchiveHistory` と同じ流儀）。
+形式は `パス <TAB> サイズ <TAB> 更新時刻Ticks`（S2CSP の `pending.tsv` と同一）。
+書き込めない環境では黙って機能無効（`ArchiveHistory` と同じ制約）。
+
+**削除方法**: **ごみ箱送り**（`RecycleOption.SendToRecycleBin`）。
+F27 のファイル削除で同じ API を既に使っているので流儀が揃う（2026-08-20 ユーザー判断）。
+
+**設定（ini `[Settings]`）**:
+
+```ini
+; 外部エディタへ送るために書き出したファイルの自動削除（未編集のもののみ）
+AutoDeleteEditingFiles=True
+; 書き出し直後の削除を防ぐ猶予秒数
+EditingFileGraceSeconds=180
+```
+
+**通知**: 出さない（掃除は裏方に徹する）。書き出し時の「編集用に書き出しました」通知で存在は認識できている。
+
+**副次的効果**: 未編集分が消えることで「残っているファイル＝編集したもの」という状態になり、
+`ExtractForEditing` の「2回目以降は編集済みの内容をそのまま開き直す」という意図がより鮮明になる。
+
+**実装量の目安**: `ExtractForEditing` に記録を数行 ／ スイープ関数（S2CSP の `PendingDelete.cs` から移植。
+マニフェストのパスと猶予判定を変えるだけ）／ 既存3箇所に1行ずつ ／ ini 2項目。
+
+**§2-4 との関係（2026-08-20 の議論）**:
+- `[S2CSP]` 専用受け口（新セクション＋専用ホットキー）は、実運用上 `ExternalEditor`（Ctrl+E）に
+  S2CSP を指定することで既に同じ役目を果たしている。二重の仕組みになるため
+  **§2-4 は実装不要とする案が出ている**（最終確定は未）。
+- **`ExternalEditor` をコードで S2CSP に固定する案は見送り**。ClipViewer は GitHub 公開中（MIT）で
+  外部ユーザーは S2CSP を持たないため、固定すると公開版の外部エディタ機能が失われる。
+  §2-4 で「公開版は `Enabled=0` 固定」と決めた判断とも矛盾する。既定値・ini 運用のままとする。
+- なお **送り先を S2CSP に固定しても本節の掃除問題は解決しない**。S2CSP から見れば ClipViewer の
+  書き出しファイルは「ユーザーの原本（pass-through 対象）」であり、S2CSP は自分が生成していない
+  ファイルを削除しないため。ClipViewer 側で掃除を持つ必要がある。
+
 
 ---
 
@@ -307,10 +690,10 @@ Microsoft.VisualBasic.FileIO.FileSystem.DeleteFile(
 v0.6.0 から **デフォルト値が変更**された。既存 ini を引き継ぐ場合、手動で以下を書き換えること。
 
 ```ini
-; 旧値 (v0.5.x) — 固定パスがデフォルトだった
+; 旧値 (v0.5.x)
 SaveDirectory=C:\<任意の作業フォルダ>
 
-; 新値 (v0.8.0〜) — ピクチャ\ClipViewer が既定
+; 新値 (v0.8.0〜)
 SaveDirectory=%USERPROFILE%\Pictures\ClipViewer
 ```
 
@@ -358,12 +741,21 @@ ToggleSharpen=F10
 ClipViewer/
 ├── ClipViewer.sln
 ├── ClipViewer.csproj           (.NET Framework 4.6, x64)
+├── AppInfo.cs                  (名前・版数・名義の唯一の置き場, v0.8.18新設 ← 版数はここだけ)
 ├── App.xaml / App.xaml.cs
-├── MainWindow.xaml             (レイアウト定義, Title: "ClipViewer v0.7.0")
+├── MainWindow.xaml             (レイアウト定義。Title は AppInfo から実行時に設定)
 ├── MainWindow.xaml.cs          (メインロジック, ~2500行超)
 ├── AppSettings.cs              (設定クラス / Key[] / MouseBindings / Filters / enum定義)
 ├── IniFileManager.cs           (ini 読み書き / ParseKeys / セクション追跡)
 ├── ImageFilters.cs             (モアレ軽減/シャープ化パイプライン, v0.7.0新設)
+├── ArchiveHistory.cs           (アーカイブ閲覧位置の履歴, F52/v0.8.0新設)
+├── LongPath.cs                 (MAX_PATH超の \\?\ 正規化, BF04/v0.8.6新設)
+├── EpubReader.cs               (画像漫画EPUBのOPF順抽出, F58/v0.8.17新設)
+├── PdfImageSource.cs           (画像PDFの最小限解析・ページ画像の取り出し, F59/v0.8.21新設)
+├── KeyBindingTable.cs          (キー操作の一覧＝判定の優先順位＋重複点検, v0.8.24新設)
+├── libs\                       (libwebp 3点。ビルド時に出力へコピー, v0.8.18〜)
+├── tools\make-release.ps1      (配布zip作成・検査, BOM付き, v0.8.18新設)
+├── README.md / CHANGELOG.md / LICENSE(CRLF) / THIRD-PARTY-NOTICES.md  (公開物の正本, v0.8.18〜)
 │
 ├── ClipViewer_統合要件定義書.md   (v0.6.0 機能仕様)
 ├── ClipViewer_実装仕様書.md       (v0.6.0 実装詳細)
